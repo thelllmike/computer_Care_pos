@@ -297,10 +297,12 @@ class OnlineOrderActionNotifier
       final userId = _ref.read(authNotifierProvider).user?.id ?? '';
       final order = await _service.fetchOrderById(orderId);
       if (order == null) throw const OnlineOrderSaleException('Order not found.');
+      // Server first: if it fails, nothing is recorded and the user can retry
+      // without leaving a duplicate expense behind.
+      await _service.addPenalty(orderId, amount);
       final db = _ref.read(databaseProvider);
       await OnlineOrderAccountingService(db)
           .recordPenalty(order, amount: amount, reason: reason, note: note, userId: userId);
-      await _service.addPenalty(orderId, amount);
       try {
         await _ref.read(syncProvider.notifier).pushChanges();
       } catch (_) {}
