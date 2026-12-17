@@ -3,7 +3,7 @@ class AppConstants {
 
   // App Info
   static const String appName = 'CP POS';
-  static const String appVersion = '1.0.0';
+  static const String appVersion = '2.4.0';
   static const String poweredBy = 'Powered by cleverproject.lk';
   static const String companyName = 'Clever Project';
   static const String developerName = 'Sachin';

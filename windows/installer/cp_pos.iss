@@ -1,6 +1,6 @@
 ; Inno Setup script for CP POS (built by .github/workflows/windows-build.yml)
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "2.4.0"
 #endif
 
 [Setup]
