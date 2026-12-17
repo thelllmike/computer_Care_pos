@@ -335,9 +335,21 @@ class _OrderRow extends StatelessWidget {
               ),
               Expanded(
                 flex: 2,
-                child: Text(
-                  Formatters.currency(order.totalAmount),
-                  style: const TextStyle(fontWeight: FontWeight.w600),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      Formatters.currency(order.isShippedOrDelivered
+                          ? order.netSale
+                          : order.totalAmount),
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    if (order.penaltyAmount > 0 && order.isShippedOrDelivered)
+                      Text(
+                        'was ${Formatters.currency(order.totalAmount)}',
+                        style: TextStyle(fontSize: 11, color: Colors.grey[100]),
+                      ),
+                  ],
                 ),
               ),
               Expanded(
