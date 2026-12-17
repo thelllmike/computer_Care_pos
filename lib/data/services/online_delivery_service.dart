@@ -9,6 +9,9 @@ class OnlineDeliveryService {
 
   OnlineDeliveryService(this._client);
 
+  /// Status filter value for orders shipped but not yet paid out.
+  static const awaitingPayoutFilter = 'AWAITING_PAYOUT';
+
   // ──────────────────────────────────────────────────────────
   // Fetch orders list
   // ──────────────────────────────────────────────────────────
@@ -18,7 +21,14 @@ class OnlineDeliveryService {
   }) async {
     final List<dynamic> data;
 
-    if (status != null && status.isNotEmpty) {
+    if (status == awaitingPayoutFilter) {
+      data = await _client
+          .from('online_orders')
+          .select('*')
+          .eq('settlement_status', 'PENDING')
+          .inFilter('delivery_status', ['SHIPPED', 'DELIVERED'])
+          .order('created_at', ascending: false);
+    } else if (status != null && status.isNotEmpty) {
       data = await _client
           .from('online_orders')
           .select('*')
@@ -41,7 +51,8 @@ class OnlineDeliveryService {
         return o.orderNumber.toLowerCase().contains(q) ||
             (o.customerName?.toLowerCase().contains(q) ?? false) ||
             (o.customerPhone?.toLowerCase().contains(q) ?? false) ||
-            (o.trackingNumber?.toLowerCase().contains(q) ?? false);
+            (o.trackingNumber?.toLowerCase().contains(q) ?? false) ||
+            (o.platformOrderRef?.toLowerCase().contains(q) ?? false);
       }).toList();
     }
 
@@ -98,6 +109,11 @@ class OnlineDeliveryService {
     String? trackingNumber,
     required String createdBy,
     required List<Map<String, dynamic>> itemsData,
+    String orderSource = 'DIRECT',
+    String? platformOrderRef,
+    DateTime? shipByDate,
+    String deliveryPaidBy = 'CUSTOMER',
+    double shopDeliveryCost = 0,
   }) async {
     final orderId = _uuid.v4();
     final orderNumber = await getNextOrderNumber();
@@ -129,6 +145,15 @@ class OnlineDeliveryService {
           : trackingNumber.trim(),
       'stock_deducted': false,
       'sales_created': false,
+      'order_source': orderSource,
+      'platform_order_ref': (platformOrderRef == null || platformOrderRef.trim().isEmpty)
+          ? null
+          : platformOrderRef.trim(),
+      'ship_by_date': shipByDate?.toUtc().toIso8601String(),
+      'delivery_paid_by': deliveryPaidBy,
+      'shop_delivery_cost': shopDeliveryCost,
+      'settlement_status':
+          settlementStatusFor(orderSource: orderSource, paymentMethod: paymentMethod),
       'created_by': createdBy,
       'sync_status': 'SYNCED',
     });
@@ -153,6 +178,83 @@ class OnlineDeliveryService {
 
     final created = await fetchOrderById(orderId);
     return created!;
+  }
+
+  /// Daraz always pays out later; a COD order is paid by the courier later.
+  /// Everything else is paid at the shop or in advance.
+  static String settlementStatusFor({
+    required String orderSource,
+    required String paymentMethod,
+  }) =>
+      (orderSource == 'DARAZ' || paymentMethod == 'COD') ? 'PENDING' : 'NONE';
+
+  // ──────────────────────────────────────────────────────────
+  // Payout received from Daraz / the courier
+  // ──────────────────────────────────────────────────────────
+  Future<void> markSettled(String id,
+      {required double receivedAmount, required double fees}) async {
+    await _client.from('online_orders').update({
+      'settlement_status': 'SETTLED',
+      'settled_amount': receivedAmount,
+      'settlement_fees': fees,
+      'settled_at': DateTime.now().toUtc().toIso8601String(),
+      'paid_amount': receivedAmount,
+    }).eq('id', id);
+  }
+
+  // ──────────────────────────────────────────────────────────
+  // Returned / failed delivery (the POS sale is returned locally first)
+  // ──────────────────────────────────────────────────────────
+  Future<void> markReturned(String id,
+      {required double returnCost, String? reason}) async {
+    await _client.from('online_orders').update({
+      'delivery_status': 'RETURNED',
+      'return_cost': returnCost,
+      'return_reason': (reason == null || reason.trim().isEmpty) ? null : reason.trim(),
+      'returned_at': DateTime.now().toUtc().toIso8601String(),
+      // Nothing more to collect on a returned order.
+      'settlement_status': 'NONE',
+    }).eq('id', id);
+  }
+
+  // ──────────────────────────────────────────────────────────
+  // Penalty on an order (late shipping, cancellation…)
+  // ──────────────────────────────────────────────────────────
+  Future<void> addPenalty(String id, double amount) async {
+    final row = await _client
+        .from('online_orders')
+        .select('penalty_amount')
+        .eq('id', id)
+        .single();
+    final current = (row['penalty_amount'] as num?)?.toDouble() ?? 0.0;
+    await _client
+        .from('online_orders')
+        .update({'penalty_amount': current + amount}).eq('id', id);
+  }
+
+  // ──────────────────────────────────────────────────────────
+  // Past returned / cancelled orders for a customer (by id or phone)
+  // ──────────────────────────────────────────────────────────
+  Future<List<OnlineOrderModel>> fetchProblemOrders({
+    String? customerId,
+    String? phone,
+  }) async {
+    final digits = phone?.replaceAll(RegExp(r'[^0-9]'), '') ?? '';
+    final filters = <String>[
+      if (customerId != null && customerId.isNotEmpty) 'customer_id.eq.$customerId',
+      if (digits.length >= 9) 'customer_phone.ilike.%${digits.substring(digits.length - 9)}%',
+    ];
+    if (filters.isEmpty) return [];
+    final data = await _client
+        .from('online_orders')
+        .select('*')
+        .or(filters.join(','))
+        .inFilter('delivery_status', ['RETURNED', 'CANCELLED'])
+        .order('created_at', ascending: false)
+        .limit(20);
+    return (data as List)
+        .map((e) => OnlineOrderModel.fromMap(e as Map<String, dynamic>))
+        .toList();
   }
 
   // ──────────────────────────────────────────────────────────
@@ -342,6 +444,36 @@ class OnlineDeliveryService {
       final item = Map<String, dynamic>.from(e as Map<String, dynamic>);
       // Inject as 'products' key so OnlineOrderItemModel.fromMap
       // continues to work without any model changes.
+      item['products'] = productById[item['product_id'] as String];
+      return OnlineOrderItemModel.fromMap(item);
+    }).toList();
+  }
+
+  // ──────────────────────────────────────────────────────────
+  // Items of many orders, with product names (for reports)
+  // ──────────────────────────────────────────────────────────
+  Future<List<OnlineOrderItemModel>> fetchItemsForOrders(List<String> orderIds) async {
+    if (orderIds.isEmpty) return [];
+    final rawItems = await _client
+        .from('online_order_items')
+        .select('*')
+        .inFilter('online_order_id', orderIds);
+    final items = rawItems as List;
+    if (items.isEmpty) return [];
+    final productIds = items
+        .map((e) => (e as Map<String, dynamic>)['product_id'] as String)
+        .toSet()
+        .toList();
+    final rawProducts = await _client
+        .from('products')
+        .select('id, name, requires_serial')
+        .inFilter('id', productIds);
+    final productById = <String, Map<String, dynamic>>{
+      for (final p in rawProducts as List)
+        (p as Map<String, dynamic>)['id'] as String: p,
+    };
+    return items.map((e) {
+      final item = Map<String, dynamic>.from(e as Map<String, dynamic>);
       item['products'] = productById[item['product_id'] as String];
       return OnlineOrderItemModel.fromMap(item);
     }).toList();

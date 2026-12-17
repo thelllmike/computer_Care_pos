@@ -113,6 +113,11 @@ class OnlineOrderActionNotifier
     String? notes,
     String? trackingNumber,
     required List<Map<String, dynamic>> itemsData,
+    String orderSource = 'DIRECT',
+    String? platformOrderRef,
+    DateTime? shipByDate,
+    String deliveryPaidBy = 'CUSTOMER',
+    double shopDeliveryCost = 0,
   }) async {
     state = state.copyWith(isLoading: true, error: null);
     try {
@@ -137,6 +142,11 @@ class OnlineOrderActionNotifier
         trackingNumber: trackingNumber,
         createdBy: userId,
         itemsData: itemsData,
+        orderSource: orderSource,
+        platformOrderRef: platformOrderRef,
+        shipByDate: shipByDate,
+        deliveryPaidBy: deliveryPaidBy,
+        shopDeliveryCost: shopDeliveryCost,
       );
       _ref.read(onlineOrdersRefreshProvider.notifier).state++;
       state = state.copyWith(isLoading: false, isSuccess: true);
@@ -208,6 +218,10 @@ class OnlineOrderActionNotifier
 
       await _pushUntilSynced(db, sale.id);
 
+      // Free delivery: what the shop pays the courier is an expense. Fixed id,
+      // so pressing "Ship" again after a failure does not add it twice.
+      await OnlineOrderAccountingService(db).recordShopDeliveryCost(order, userId: userId);
+
       final result = await _service.linkSale(orderId, sale.id, userId);
       _ref.read(onlineOrdersRefreshProvider.notifier).state++;
       state = state.copyWith(
@@ -254,10 +268,100 @@ class OnlineOrderActionNotifier
     }
   }
 
+  // Payout received from Daraz / the courier. Fees (expected − received)
+  // are recorded as an expense on this computer.
+  Future<void> markSettled(String orderId, double receivedAmount) async {
+    state = state.copyWith(isLoading: true, error: null);
+    try {
+      final userId = _ref.read(authNotifierProvider).user?.id ?? '';
+      final order = await _service.fetchOrderById(orderId);
+      if (order == null) throw const OnlineOrderSaleException('Order not found.');
+      final db = _ref.read(databaseProvider);
+      final fees = await OnlineOrderAccountingService(db)
+          .recordSettlement(order, receivedAmount, userId: userId);
+      await _service.markSettled(orderId, receivedAmount: receivedAmount, fees: fees);
+      _ref.read(onlineOrdersRefreshProvider.notifier).state++;
+      state = state.copyWith(
+          isLoading: false, isSuccess: true, resultData: {'message': 'Payout recorded.'});
+    } catch (e) {
+      state = state.copyWith(isLoading: false, error: e.toString());
+    }
+  }
+
+  // Penalty (late shipping, cancellation…): expense on this computer, and
+  // added to the order so the expected payout goes down by the same amount.
+  Future<void> addPenalty(String orderId,
+      {required double amount, required String reason, String? note}) async {
+    state = state.copyWith(isLoading: true, error: null);
+    try {
+      final userId = _ref.read(authNotifierProvider).user?.id ?? '';
+      final order = await _service.fetchOrderById(orderId);
+      if (order == null) throw const OnlineOrderSaleException('Order not found.');
+      final db = _ref.read(databaseProvider);
+      final accounting = OnlineOrderAccountingService(db);
+      // Check the sale is here before touching the server, then server first:
+      // if it fails, nothing is recorded and the user can simply retry.
+      await accounting.penaltySaleId(order);
+      await _service.addPenalty(orderId, amount);
+      await accounting.recordPenalty(order,
+          amount: amount, reason: reason, note: note, userId: userId);
+      try {
+        await _ref.read(syncProvider.notifier).pushChanges();
+      } catch (_) {}
+      _ref.read(onlineOrdersRefreshProvider.notifier).state++;
+      state = state.copyWith(
+          isLoading: false, isSuccess: true, resultData: {'message': 'Penalty recorded.'});
+    } catch (e) {
+      state = state.copyWith(isLoading: false, error: e.toString());
+    }
+  }
+
+  // Returned / failed delivery: stock and serials go back in, the payment is
+  // reversed, and the penalty / return shipping is recorded as an expense.
+  Future<void> returnOrder(String orderId,
+      {required double returnCost, String? reason}) async {
+    state = state.copyWith(isLoading: true, error: null);
+    try {
+      final userId = _ref.read(authNotifierProvider).user?.id ?? '';
+      final order = await _service.fetchOrderById(orderId);
+      if (order == null) throw const OnlineOrderSaleException('Order not found.');
+      final db = _ref.read(databaseProvider);
+      await OnlineOrderAccountingService(db)
+          .returnOrder(order, cost: returnCost, reason: reason, userId: userId);
+      await _service.markReturned(orderId, returnCost: returnCost, reason: reason);
+      // Upload the returned sale and the expense now; ignore failures, the
+      // normal sync will retry.
+      try {
+        await _ref.read(syncProvider.notifier).pushChanges();
+      } catch (_) {}
+      _ref.read(onlineOrdersRefreshProvider.notifier).state++;
+      state = state.copyWith(
+          isLoading: false,
+          isSuccess: true,
+          resultData: {'message': 'Order returned. Items are back in stock.'});
+    } catch (e) {
+      state = state.copyWith(isLoading: false, error: e.toString());
+    }
+  }
+
   void reset() {
     state = const OnlineOrderActionState();
   }
 }
+
+// ──────────────────────────────────────────────────────────────
+// Past returned / cancelled orders for a customer, keyed by
+// "customerId|phone". Used to warn before taking a COD order.
+// ──────────────────────────────────────────────────────────────
+final customerProblemOrdersProvider =
+    FutureProvider.family<List<OnlineOrderModel>, String>((ref, key) async {
+  final parts = key.split('|');
+  final customerId = parts.isNotEmpty && parts[0].isNotEmpty ? parts[0] : null;
+  final phone = parts.length > 1 ? parts[1] : null;
+  return ref
+      .watch(onlineDeliveryServiceProvider)
+      .fetchProblemOrders(customerId: customerId, phone: phone);
+});
 
 final onlineOrderActionProvider = StateNotifierProvider<
     OnlineOrderActionNotifier, OnlineOrderActionState>((ref) {

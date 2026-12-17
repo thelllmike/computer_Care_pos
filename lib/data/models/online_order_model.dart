@@ -32,6 +32,21 @@ class OnlineOrderModel {
   final DateTime createdAt;
   final DateTime? updatedAt;
 
+  // Source, delivery cost, settlement and returns (migration 011)
+  final String orderSource; // DIRECT | DARAZ
+  final String? platformOrderRef; // Daraz order number
+  final DateTime? shipByDate;
+  final String deliveryPaidBy; // CUSTOMER | SHOP
+  final double shopDeliveryCost;
+  final String settlementStatus; // NONE | PENDING | SETTLED
+  final double settledAmount;
+  final double settlementFees;
+  final DateTime? settledAt;
+  final double returnCost;
+  final String? returnReason;
+  final DateTime? returnedAt;
+  final double penaltyAmount; // late shipping, cancellation… (not the return cost)
+
   // Nested items (populated on detail fetch)
   final List<OnlineOrderItemModel> items;
 
@@ -65,6 +80,19 @@ class OnlineOrderModel {
     this.createdBy,
     required this.createdAt,
     this.updatedAt,
+    this.orderSource = 'DIRECT',
+    this.platformOrderRef,
+    this.shipByDate,
+    this.deliveryPaidBy = 'CUSTOMER',
+    this.shopDeliveryCost = 0,
+    this.settlementStatus = 'NONE',
+    this.settledAmount = 0,
+    this.settlementFees = 0,
+    this.settledAt,
+    this.returnCost = 0,
+    this.returnReason,
+    this.returnedAt,
+    this.penaltyAmount = 0,
     this.items = const [],
   });
 
@@ -105,6 +133,19 @@ class OnlineOrderModel {
       updatedAt: map['updated_at'] != null
           ? DateTime.parse(map['updated_at'] as String)
           : null,
+      orderSource: (map['order_source'] as String?) ?? 'DIRECT',
+      platformOrderRef: map['platform_order_ref'] as String?,
+      shipByDate: _date(map['ship_by_date']),
+      deliveryPaidBy: (map['delivery_paid_by'] as String?) ?? 'CUSTOMER',
+      shopDeliveryCost: (map['shop_delivery_cost'] as num?)?.toDouble() ?? 0.0,
+      settlementStatus: (map['settlement_status'] as String?) ?? 'NONE',
+      settledAmount: (map['settled_amount'] as num?)?.toDouble() ?? 0.0,
+      settlementFees: (map['settlement_fees'] as num?)?.toDouble() ?? 0.0,
+      settledAt: _date(map['settled_at']),
+      returnCost: (map['return_cost'] as num?)?.toDouble() ?? 0.0,
+      returnReason: map['return_reason'] as String?,
+      returnedAt: _date(map['returned_at']),
+      penaltyAmount: (map['penalty_amount'] as num?)?.toDouble() ?? 0.0,
       items: (map['online_order_items'] as List<dynamic>?)
               ?.map((e) => OnlineOrderItemModel.fromMap(e as Map<String, dynamic>))
               .toList() ??
@@ -143,8 +184,23 @@ class OnlineOrderModel {
       'created_by': createdBy,
       'created_at': createdAt.toIso8601String(),
       'updated_at': updatedAt?.toIso8601String(),
+      'order_source': orderSource,
+      'platform_order_ref': platformOrderRef,
+      'ship_by_date': shipByDate?.toIso8601String(),
+      'delivery_paid_by': deliveryPaidBy,
+      'shop_delivery_cost': shopDeliveryCost,
+      'settlement_status': settlementStatus,
+      'settled_amount': settledAmount,
+      'settlement_fees': settlementFees,
+      'settled_at': settledAt?.toIso8601String(),
+      'return_cost': returnCost,
+      'return_reason': returnReason,
+      'returned_at': returnedAt?.toIso8601String(),
+      'penalty_amount': penaltyAmount,
     };
   }
+
+  static DateTime? _date(dynamic v) => v == null ? null : DateTime.parse(v as String);
 
   OnlineOrderModel copyWith({List<OnlineOrderItemModel>? items}) {
     return OnlineOrderModel(
@@ -177,9 +233,41 @@ class OnlineOrderModel {
       createdBy: createdBy,
       createdAt: createdAt,
       updatedAt: updatedAt,
+      orderSource: orderSource,
+      platformOrderRef: platformOrderRef,
+      shipByDate: shipByDate,
+      deliveryPaidBy: deliveryPaidBy,
+      shopDeliveryCost: shopDeliveryCost,
+      settlementStatus: settlementStatus,
+      settledAmount: settledAmount,
+      settlementFees: settlementFees,
+      settledAt: settledAt,
+      returnCost: returnCost,
+      returnReason: returnReason,
+      returnedAt: returnedAt,
+      penaltyAmount: penaltyAmount,
       items: items ?? this.items,
     );
   }
+
+  bool get isDaraz => orderSource == 'DARAZ';
+  bool get isCod => paymentMethod == 'COD';
+  bool get shopPaysDelivery => deliveryPaidBy == 'SHOP';
+  bool get awaitingSettlement => settlementStatus == 'PENDING';
+  bool get isShippedOrDelivered =>
+      deliveryStatus == 'SHIPPED' || deliveryStatus == 'DELIVERED';
+
+  /// Not shipped yet and past the Daraz ship-by deadline.
+  bool get isLateToShip =>
+      shipByDate != null &&
+      const {'PENDING', 'CONFIRMED', 'PACKED'}.contains(deliveryStatus) &&
+      DateTime.now().isAfter(shipByDate!);
+
+  /// Money the shop should receive from the courier / Daraz. Penalties
+  /// already recorded are taken off, since Daraz deducts them from the payout.
+  double get expectedPayout => totalAmount - penaltyAmount;
+
+  String get sourceLabel => isDaraz ? 'Daraz' : 'Direct';
 
   String get displayCustomerName =>
       customerName?.isNotEmpty == true ? customerName! : 'Guest Customer';

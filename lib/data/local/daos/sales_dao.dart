@@ -519,6 +519,55 @@ class SalesDao extends DatabaseAccessor<AppDatabase> with _$SalesDaoMixin {
     });
   }
 
+  // ==================== Penalties ====================
+
+  /// Takes a penalty (e.g. Daraz late-shipping fine) off a completed sale:
+  /// the sale total, profit and amount received all go down by [amount], so
+  /// sales reports show the lower figure. The money never arrived, so a
+  /// negative payment is added in [method] to keep the till correct.
+  Future<Sale> deductPenalty({
+    required String saleId,
+    required double amount,
+    required String reason,
+    required PaymentMethod method,
+    String? by,
+  }) async {
+    if (amount <= 0) throw Exception('Penalty must be more than zero.');
+    return transaction(() async {
+      final sale = await getSaleById(saleId);
+      if (sale == null) throw Exception('Sale not found.');
+      if (sale.status == 'RETURNED') {
+        throw Exception('This sale has been returned; there is nothing to deduct from.');
+      }
+      final now = DateTime.now();
+      final note = 'PENALTY -${amount.toStringAsFixed(2)}: $reason';
+
+      await into(payments).insert(PaymentsCompanion.insert(
+        id: _uuid.v4(),
+        saleId: saleId,
+        paymentMethod: method.code,
+        amount: -amount,
+        paymentDate: now,
+        notes: Value(note),
+        receivedBy: Value(by),
+        syncStatus: const Value('PENDING'),
+        localUpdatedAt: Value(now),
+      ));
+
+      await (update(sales)..where((t) => t.id.equals(saleId))).write(SalesCompanion(
+        discountAmount: Value(sale.discountAmount + amount),
+        totalAmount: Value(sale.totalAmount - amount),
+        grossProfit: Value(sale.grossProfit - amount),
+        paidAmount: Value(sale.paidAmount - amount),
+        notes: Value(sale.notes == null || sale.notes!.isEmpty ? note : '${sale.notes}\n$note'),
+        updatedAt: Value(now),
+        syncStatus: const Value('PENDING'),
+        localUpdatedAt: Value(now),
+      ));
+      return (await getSaleById(saleId))!;
+    });
+  }
+
   // ==================== Sale Items ====================
 
   // Get sale items

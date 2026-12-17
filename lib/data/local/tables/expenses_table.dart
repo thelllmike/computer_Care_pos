@@ -35,6 +35,9 @@ enum ExpenseCategory {
   supplies('SUPPLIES', 'Office Supplies'),
   maintenance('MAINTENANCE', 'Maintenance'),
   transport('TRANSPORT', 'Transport'),
+  onlineDelivery('ONLINE_DELIVERY', 'Online Delivery Cost'),
+  onlineFees('ONLINE_FEES', 'Daraz / COD Fees'),
+  onlineReturns('ONLINE_RETURNS', 'Online Returns & Penalties'),
   other('OTHER', 'Other');
 
   final String code;

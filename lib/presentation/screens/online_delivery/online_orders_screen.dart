@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/utils/formatters.dart';
 import '../../../data/models/online_order_model.dart';
+import '../../../data/services/online_delivery_service.dart';
 import '../../providers/online_delivery/online_delivery_provider.dart';
 import 'dialogs/create_online_order_dialog.dart';
 import 'dialogs/online_order_detail_dialog.dart';
@@ -51,7 +52,13 @@ class OnlineOrdersScreen extends ConsumerWidget {
                   .read(onlineOrderSearchQueryProvider.notifier)
                   .state = q,
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
+            _AlertStrip(
+              onShowPayouts: () => ref
+                  .read(onlineOrderStatusFilterProvider.notifier)
+                  .state = OnlineDeliveryService.awaitingPayoutFilter,
+            ),
+            const SizedBox(height: 12),
 
             // Orders list
             Expanded(
@@ -147,7 +154,7 @@ class _FilterBarState extends State<_FilterBar> {
               width: 300,
               child: TextBox(
                 controller: _searchController,
-                placeholder: 'Search order / customer / tracking no...',
+                placeholder: 'Search order / customer / tracking / Daraz no...',
                 prefix: const Padding(
                   padding: EdgeInsets.only(left: 8),
                   child: Icon(FluentIcons.search, size: 14),
@@ -171,6 +178,9 @@ class _FilterBarState extends State<_FilterBar> {
                 ComboBoxItem(
                     value: 'CANCELLED', child: Text('Cancelled')),
                 ComboBoxItem(value: 'RETURNED', child: Text('Returned')),
+                ComboBoxItem(
+                    value: OnlineDeliveryService.awaitingPayoutFilter,
+                    child: Text('Waiting for payout')),
               ],
               onChanged: widget.onStatusChanged,
             ),
@@ -271,6 +281,7 @@ class _OrderRow extends StatelessWidget {
                       order.orderNumber,
                       style: const TextStyle(fontWeight: FontWeight.w600),
                     ),
+                    _OrderTags(order: order),
                     if (order.trackingNumber != null)
                       Row(
                         children: [
@@ -373,6 +384,98 @@ class _EmptyState extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+// ──────────────────────────────────────────────────────────────
+// Small tags under the order number: source, COD, payout, late
+// ──────────────────────────────────────────────────────────────
+class _OrderTags extends StatelessWidget {
+  final OnlineOrderModel order;
+  const _OrderTags({required this.order});
+
+  @override
+  Widget build(BuildContext context) {
+    final tags = <(String, Color)>[
+      if (order.penaltyAmount > 0) ('Penalty', const Color(0xFFD13438)),
+      if (order.isDaraz) ('Daraz', const Color(0xFFF57224)),
+      if (order.isCod) ('COD', const Color(0xFF0078D4)),
+      if (order.isLateToShip) ('Late to ship', const Color(0xFFD13438)),
+      if (order.isShippedOrDelivered && order.awaitingSettlement)
+        ('Payout due', const Color(0xFFB58900)),
+    ];
+    if (tags.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Wrap(
+        spacing: 4,
+        runSpacing: 2,
+        children: [
+          for (final (label, color) in tags)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                color: color.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(3),
+              ),
+              child: Text(label,
+                  style: TextStyle(
+                      fontSize: 10, color: color, fontWeight: FontWeight.w600)),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ──────────────────────────────────────────────────────────────
+// Money still owed by Daraz / couriers, and Daraz orders past
+// their ship-by date. Uses all orders, whatever the filter.
+// ──────────────────────────────────────────────────────────────
+final _allOnlineOrdersProvider =
+    FutureProvider<List<OnlineOrderModel>>((ref) async {
+  ref.watch(onlineOrdersRefreshProvider);
+  return ref.watch(onlineDeliveryServiceProvider).fetchOrders();
+});
+
+class _AlertStrip extends ConsumerWidget {
+  final VoidCallback onShowPayouts;
+  const _AlertStrip({required this.onShowPayouts});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final orders = ref.watch(_allOnlineOrdersProvider).valueOrNull;
+    if (orders == null) return const SizedBox.shrink();
+    final due = orders
+        .where((o) => o.isShippedOrDelivered && o.awaitingSettlement)
+        .toList();
+    final dueTotal = due.fold<double>(0, (a, o) => a + o.expectedPayout);
+    final late = orders.where((o) => o.isLateToShip).toList();
+    if (due.isEmpty && late.isEmpty) return const SizedBox.shrink();
+
+    return Row(
+      children: [
+        if (due.isNotEmpty)
+          Expanded(
+            child: InfoBar(
+              title: Text('Waiting for payout: ${Formatters.currency(dueTotal)}'),
+              content: Text('${due.length} shipped COD / Daraz order(s) not paid yet.'),
+              severity: InfoBarSeverity.warning,
+              action: Button(onPressed: onShowPayouts, child: const Text('Show')),
+            ),
+          ),
+        if (due.isNotEmpty && late.isNotEmpty) const SizedBox(width: 12),
+        if (late.isNotEmpty)
+          Expanded(
+            child: InfoBar(
+              title: Text('${late.length} Daraz order(s) past ship-by date'),
+              content: Text('${late.take(3).map((o) => o.orderNumber).join(', ')}'
+                  ' — ship now to avoid more penalties.'),
+              severity: InfoBarSeverity.error,
+            ),
+          ),
+      ],
     );
   }
 }
