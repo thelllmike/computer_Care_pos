@@ -218,6 +218,21 @@ class OnlineDeliveryService {
   }
 
   // ──────────────────────────────────────────────────────────
+  // Penalty on an order (late shipping, cancellation…)
+  // ──────────────────────────────────────────────────────────
+  Future<void> addPenalty(String id, double amount) async {
+    final row = await _client
+        .from('online_orders')
+        .select('penalty_amount')
+        .eq('id', id)
+        .single();
+    final current = (row['penalty_amount'] as num?)?.toDouble() ?? 0.0;
+    await _client
+        .from('online_orders')
+        .update({'penalty_amount': current + amount}).eq('id', id);
+  }
+
+  // ──────────────────────────────────────────────────────────
   // Past returned / cancelled orders for a customer (by id or phone)
   // ──────────────────────────────────────────────────────────
   Future<List<OnlineOrderModel>> fetchProblemOrders({

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../core/utils/formatters.dart';
 import '../../../../data/models/online_order_model.dart';
+import '../../../../data/services/online_order_sale_service.dart';
 import '../../../providers/online_delivery/online_delivery_provider.dart';
 import '../widgets/order_status_chip.dart';
 import 'assign_serials_dialog.dart';
@@ -252,6 +253,11 @@ class OnlineOrderDetailDialog extends ConsumerWidget {
                             label: 'Delivery',
                             value: 'Free to customer — shop pays '
                                 '${Formatters.currency(order.shopDeliveryCost)}'),
+                      if (order.penaltyAmount > 0)
+                        _DetailRow(
+                            label: 'Penalties',
+                            value: Formatters.currency(order.penaltyAmount),
+                            bold: true),
                       if (order.settlementStatus != 'NONE')
                         _DetailRow(
                             label: 'Payout',
@@ -447,6 +453,10 @@ class OnlineOrderDetailDialog extends ConsumerWidget {
         break;
     }
 
+    buttons.add(Button(
+      onPressed: isLoading ? null : () => _addPenalty(context, ref, order),
+      child: const Text('Add Penalty'),
+    ));
     if (order.isShippedOrDelivered && order.awaitingSettlement) {
       buttons.add(Button(
         onPressed: isLoading ? null : () => _recordPayout(context, ref, order),
@@ -602,6 +612,85 @@ Future<void> _recordPayout(
   if (ok != true) return;
   final received = double.tryParse(controller.text) ?? 0;
   await ref.read(onlineOrderActionProvider.notifier).markSettled(order.id, received);
+}
+
+/// A penalty from Daraz / the courier (late shipping, cancellation…).
+Future<void> _addPenalty(
+    BuildContext context, WidgetRef ref, OnlineOrderModel order) async {
+  final amountController = TextEditingController();
+  final noteController = TextEditingController();
+  String reason = order.isLateToShip
+      ? 'Late shipping'
+      : order.deliveryStatus == 'CANCELLED'
+          ? 'Seller cancellation / out of stock'
+          : OnlineOrderAccountingService.penaltyReasons.first;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, setState) {
+        final amount = double.tryParse(amountController.text) ?? 0;
+        return ContentDialog(
+          title: Text('Add Penalty — ${order.orderNumber}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              InfoLabel(
+                label: 'Penalty for',
+                child: ComboBox<String>(
+                  value: reason,
+                  isExpanded: true,
+                  items: [
+                    for (final r in OnlineOrderAccountingService.penaltyReasons)
+                      ComboBoxItem(value: r, child: Text(r)),
+                  ],
+                  onChanged: (v) => setState(() => reason = v ?? reason),
+                ),
+              ),
+              const SizedBox(height: 12),
+              InfoLabel(
+                label: 'Amount',
+                child: TextBox(
+                  controller: amountController,
+                  autofocus: true,
+                  placeholder: '0.00',
+                  keyboardType: TextInputType.number,
+                  onChanged: (_) => setState(() {}),
+                ),
+              ),
+              const SizedBox(height: 12),
+              InfoLabel(
+                label: 'Note (optional)',
+                child: TextBox(
+                  controller: noteController,
+                  placeholder: 'e.g. Daraz statement reference',
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Saved as an expense (Online Returns & Penalties)'
+                '${order.awaitingSettlement ? ' and taken off the payout you expect from ${order.isDaraz ? 'Daraz' : 'the courier'}' : ''}.',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ],
+          ),
+          actions: [
+            Button(
+                child: const Text('Cancel'),
+                onPressed: () => Navigator.pop(dialogContext, false)),
+            FilledButton(
+                onPressed: amount <= 0 ? null : () => Navigator.pop(dialogContext, true),
+                child: const Text('Add Penalty')),
+          ],
+        );
+      },
+    ),
+  );
+  if (ok != true) return;
+  final amount = double.tryParse(amountController.text) ?? 0;
+  final note = noteController.text.trim();
+  await ref.read(onlineOrderActionProvider.notifier).addPenalty(order.id,
+      amount: amount, reason: reason, note: note.isEmpty ? null : note);
 }
 
 /// Returned / failed delivery: stock back in, cost recorded.

@@ -315,6 +315,29 @@ void main() {
       await db.close();
     });
 
+    test('a late-shipping penalty is an expense and is not counted again as a payout fee', () async {
+      final db = await _db();
+      final acc = OnlineOrderAccountingService(db);
+      final order = _order([_item('p1', qty: 2, price: 5000)], source: 'DARAZ');
+
+      await acc.recordPenalty(order, amount: 500, reason: 'Late shipping');
+      final e = await expenses(db);
+      expect(e.single.amount, 500);
+      expect(e.single.category, 'ONLINE_RETURNS');
+      expect(e.single.description, contains('Late shipping'));
+
+      // Daraz pays 10000 - 500 penalty - 1350 commission = 8150
+      final penalised = OnlineOrderModel.fromMap({
+        ...order.toMap(),
+        'penalty_amount': 500.0,
+      });
+      expect(penalised.expectedPayout, 9500);
+      expect(await acc.recordSettlement(penalised, 8150), 1350);
+      final all = await expenses(db);
+      expect(all.map((x) => x.amount), unorderedEquals([500, 1350]));
+      await db.close();
+    });
+
     test('Daraz and COD orders wait for a payout, others do not', () {
       String st(String src, String pm) =>
           OnlineDeliveryService.settlementStatusFor(orderSource: src, paymentMethod: pm);

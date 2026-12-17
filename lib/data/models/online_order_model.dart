@@ -45,6 +45,7 @@ class OnlineOrderModel {
   final double returnCost;
   final String? returnReason;
   final DateTime? returnedAt;
+  final double penaltyAmount; // late shipping, cancellation… (not the return cost)
 
   // Nested items (populated on detail fetch)
   final List<OnlineOrderItemModel> items;
@@ -91,6 +92,7 @@ class OnlineOrderModel {
     this.returnCost = 0,
     this.returnReason,
     this.returnedAt,
+    this.penaltyAmount = 0,
     this.items = const [],
   });
 
@@ -143,6 +145,7 @@ class OnlineOrderModel {
       returnCost: (map['return_cost'] as num?)?.toDouble() ?? 0.0,
       returnReason: map['return_reason'] as String?,
       returnedAt: _date(map['returned_at']),
+      penaltyAmount: (map['penalty_amount'] as num?)?.toDouble() ?? 0.0,
       items: (map['online_order_items'] as List<dynamic>?)
               ?.map((e) => OnlineOrderItemModel.fromMap(e as Map<String, dynamic>))
               .toList() ??
@@ -193,6 +196,7 @@ class OnlineOrderModel {
       'return_cost': returnCost,
       'return_reason': returnReason,
       'returned_at': returnedAt?.toIso8601String(),
+      'penalty_amount': penaltyAmount,
     };
   }
 
@@ -241,6 +245,7 @@ class OnlineOrderModel {
       returnCost: returnCost,
       returnReason: returnReason,
       returnedAt: returnedAt,
+      penaltyAmount: penaltyAmount,
       items: items ?? this.items,
     );
   }
@@ -258,8 +263,9 @@ class OnlineOrderModel {
       const {'PENDING', 'CONFIRMED', 'PACKED'}.contains(deliveryStatus) &&
       DateTime.now().isAfter(shipByDate!);
 
-  /// Money the shop should receive from the courier / Daraz.
-  double get expectedPayout => totalAmount;
+  /// Money the shop should receive from the courier / Daraz. Penalties
+  /// already recorded are taken off, since Daraz deducts them from the payout.
+  double get expectedPayout => totalAmount - penaltyAmount;
 
   String get sourceLabel => isDaraz ? 'Daraz' : 'Direct';
 

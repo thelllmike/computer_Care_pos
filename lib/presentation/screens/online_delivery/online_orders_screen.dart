@@ -398,6 +398,7 @@ class _OrderTags extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tags = <(String, Color)>[
+      if (order.penaltyAmount > 0) ('Penalty', const Color(0xFFD13438)),
       if (order.isDaraz) ('Daraz', const Color(0xFFF57224)),
       if (order.isCod) ('COD', const Color(0xFF0078D4)),
       if (order.isLateToShip) ('Late to ship', const Color(0xFFD13438)),

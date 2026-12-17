@@ -16,6 +16,8 @@
 --   settled_amount      Money actually received
 --   settlement_fees     Expected − received (commission, COD fee…)
 --   return_cost         Penalty + return shipping on a returned order
+--   penalty_amount      Other penalties on the order (late shipping,
+--                       seller cancellation…), each also an expense
 --
 -- Returning an order is done by the app: it returns the POS sale
 -- on the computer (stock and serials back in), records the cost as
@@ -36,7 +38,8 @@ ALTER TABLE online_orders
   ADD COLUMN IF NOT EXISTS settled_at         TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS return_cost        DOUBLE PRECISION NOT NULL DEFAULT 0.0,
   ADD COLUMN IF NOT EXISTS return_reason      TEXT,
-  ADD COLUMN IF NOT EXISTS returned_at        TIMESTAMPTZ;
+  ADD COLUMN IF NOT EXISTS returned_at        TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS penalty_amount     DOUBLE PRECISION NOT NULL DEFAULT 0.0;
 
 CREATE INDEX IF NOT EXISTS idx_online_orders_customer_phone    ON online_orders(customer_phone);
 CREATE INDEX IF NOT EXISTS idx_online_orders_settlement_status ON online_orders(settlement_status);

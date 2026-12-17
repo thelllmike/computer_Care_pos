@@ -54,6 +54,7 @@ class OnlineReportData {
   int get lostCount => orders.where((o) => o.deliveryStatus == 'CANCELLED' || o.deliveryStatus == 'RETURNED').length;
   List<OnlineOrderModel> get returned => orders.where((o) => o.deliveryStatus == 'RETURNED').toList();
   double get returnCosts => returned.fold(0.0, (a, o) => a + o.returnCost);
+  double get penalties => orders.fold(0.0, (a, o) => a + o.penaltyAmount);
   double get fees => completed.fold(0.0, (a, o) => a + o.settlementFees);
   double get shopDelivery =>
       [...completed, ...returned].fold(0.0, (a, o) => a + (o.shopPaysDelivery ? o.shopDeliveryCost : 0));
@@ -62,7 +63,8 @@ class OnlineReportData {
       completed.fold(0.0, (a, o) => a + o.grossProfit + (o.shopPaysDelivery ? o.shopDeliveryCost : 0)) -
       fees -
       shopDelivery -
-      returnCosts;
+      returnCosts -
+      penalties;
   double get payoutDueTotal => payoutDue.fold(0.0, (a, o) => a + o.expectedPayout);
   double salesBy(String source) =>
       completed.where((o) => o.orderSource == source).fold(0.0, (a, o) => a + o.totalAmount);
@@ -181,7 +183,7 @@ class _OnlineDeliveryReportState extends ConsumerState<OnlineDeliveryReport> {
                   IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                     Expanded(child: KpiTile(title: 'Net profit after costs', value: Formatters.currency(d.netProfit), note: 'After fees, free delivery and returns')),
                     const SizedBox(width: 12),
-                    Expanded(child: KpiTile(title: 'Lost to returns', value: Formatters.currency(d.returnCosts), note: '${d.returned.length} returned · penalties + return shipping')),
+                    Expanded(child: KpiTile(title: 'Lost to returns & penalties', value: Formatters.currency(d.returnCosts + d.penalties), note: '${d.returned.length} returned · other penalties ${Formatters.currency(d.penalties)}')),
                     const SizedBox(width: 12),
                     Expanded(child: KpiTile(title: 'Daraz / COD fees', value: Formatters.currency(d.fees), note: 'Free delivery paid: ${Formatters.currency(d.shopDelivery)}')),
                     const SizedBox(width: 12),

@@ -187,6 +187,30 @@ class OnlineOrderAccountingService {
     );
   }
 
+  static const penaltyReasons = [
+    'Late shipping',
+    'Seller cancellation / out of stock',
+    'Wrong or damaged item claim',
+    'Failed delivery / return',
+    'Other',
+  ];
+
+  /// A penalty charged on an order (by Daraz or the courier), as an expense.
+  /// Each penalty is a separate charge, so each gets its own expense.
+  Future<Expense> recordPenalty(OnlineOrderModel order,
+      {required double amount, required String reason, String? note, String? userId}) {
+    return db.expenseDao.createExpense(
+      category: ExpenseCategory.onlineReturns.code,
+      description: '$reason penalty on ${order.orderNumber}',
+      amount: amount,
+      expenseDate: DateTime.now(),
+      referenceNumber: _ref(order),
+      vendor: order.isDaraz ? 'Daraz' : 'Courier',
+      notes: note,
+      createdBy: userId,
+    );
+  }
+
   /// Fees kept back from a payout: what we expected minus what arrived.
   static double feesFor(OnlineOrderModel order, double received) {
     final fees = order.expectedPayout - received;

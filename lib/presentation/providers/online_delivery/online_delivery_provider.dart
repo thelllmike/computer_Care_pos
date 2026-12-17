@@ -288,6 +288,30 @@ class OnlineOrderActionNotifier
     }
   }
 
+  // Penalty (late shipping, cancellation…): expense on this computer, and
+  // added to the order so the expected payout goes down by the same amount.
+  Future<void> addPenalty(String orderId,
+      {required double amount, required String reason, String? note}) async {
+    state = state.copyWith(isLoading: true, error: null);
+    try {
+      final userId = _ref.read(authNotifierProvider).user?.id ?? '';
+      final order = await _service.fetchOrderById(orderId);
+      if (order == null) throw const OnlineOrderSaleException('Order not found.');
+      final db = _ref.read(databaseProvider);
+      await OnlineOrderAccountingService(db)
+          .recordPenalty(order, amount: amount, reason: reason, note: note, userId: userId);
+      await _service.addPenalty(orderId, amount);
+      try {
+        await _ref.read(syncProvider.notifier).pushChanges();
+      } catch (_) {}
+      _ref.read(onlineOrdersRefreshProvider.notifier).state++;
+      state = state.copyWith(
+          isLoading: false, isSuccess: true, resultData: {'message': 'Penalty recorded.'});
+    } catch (e) {
+      state = state.copyWith(isLoading: false, error: e.toString());
+    }
+  }
+
   // Returned / failed delivery: stock and serials go back in, the payment is
   // reversed, and the penalty / return shipping is recorded as an expense.
   Future<void> returnOrder(String orderId,
