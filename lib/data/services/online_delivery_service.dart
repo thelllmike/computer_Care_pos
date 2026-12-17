@@ -204,7 +204,9 @@ class OnlineDeliveryService {
   }
 
   // ──────────────────────────────────────────────────────────
-  // Mark as Shipped — calls process_online_order_delivery RPC
+  // Legacy: server-side shipping (process_online_order_delivery).
+  // No longer used by the app — it deducted stock on the server,
+  // which the POS never saw. See OnlineOrderActionNotifier.markShipped.
   // ──────────────────────────────────────────────────────────
   Future<Map<String, dynamic>> markShipped(
       String orderId, String userId) async {
@@ -212,6 +214,25 @@ class OnlineDeliveryService {
       'process_online_order_delivery',
       params: {
         'p_online_order_id': orderId,
+        'p_user_id': userId,
+      },
+    );
+    return Map<String, dynamic>.from(result as Map);
+  }
+
+  // ──────────────────────────────────────────────────────────
+  // Link a POS sale (already pushed by sync) to the order and
+  // mark it SHIPPED — calls link_online_order_sale RPC.
+  // Stock and the sale are handled by the local POS sale, so
+  // the server does not deduct anything here.
+  // ──────────────────────────────────────────────────────────
+  Future<Map<String, dynamic>> linkSale(
+      String orderId, String saleId, String userId) async {
+    final result = await _client.rpc(
+      'link_online_order_sale',
+      params: {
+        'p_online_order_id': orderId,
+        'p_sale_id': saleId,
         'p_user_id': userId,
       },
     );
