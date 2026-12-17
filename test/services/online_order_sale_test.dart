@@ -315,7 +315,7 @@ void main() {
       await db.close();
     });
 
-    test('a late-shipping penalty is an expense and is not counted again as a payout fee', () async {
+    test('a penalty on an order with no sale is an expense and is not counted again as a payout fee', () async {
       final db = await _db();
       final acc = OnlineOrderAccountingService(db);
       final order = _order([_item('p1', qty: 2, price: 5000)], source: 'DARAZ');
@@ -335,6 +335,48 @@ void main() {
       expect(await acc.recordSettlement(penalised, 8150), 1350);
       final all = await expenses(db);
       expect(all.map((x) => x.amount), unorderedEquals([500, 1350]));
+      await db.close();
+    });
+
+    test('a penalty on a shipped order is taken off its sale, not added as an expense', () async {
+      final db = await _db();
+      final packed = _order([_item('p1', qty: 2, price: 5000, cost: 3000)], source: 'DARAZ');
+      await OnlineOrderSaleService(db).recordSale(packed);
+      final shipped = _order(packed.items, source: 'DARAZ', status: 'SHIPPED');
+
+      final acc = OnlineOrderAccountingService(db);
+      await acc.recordPenalty(shipped, amount: 500, reason: 'Late shipping');
+      await acc.recordPenalty(shipped, amount: 200, reason: 'Late shipping');
+
+      final sale = (await db.salesDao.getSaleById(packed.id))!;
+      expect(sale.totalAmount, 9300);
+      expect(sale.grossProfit, 3300);
+      expect(sale.paidAmount, 9300);
+      expect(sale.notes, contains('PENALTY -500.00: Late shipping'));
+      expect(sale.syncStatus, 'PENDING');
+      final summary = await db.salesDao.getSalesSummary(from, today);
+      expect(summary.totalRevenue, 9300);
+      expect(summary.totalProfit, 3300);
+      expect(summary.laborIncome, 0);
+      final pays = await db.salesDao.getSalePayments(packed.id);
+      expect(pays.map((p) => p.amount), unorderedEquals([10000, -500, -200]));
+      expect(await expenses(db), isEmpty);
+
+      // Returned later: the sale drops out, the penalties stay as an expense.
+      final penalised = OnlineOrderModel.fromMap({...shipped.toMap(), 'penalty_amount': 700.0});
+      await acc.returnOrder(penalised, cost: 0);
+      expect((await db.salesDao.getSalesSummary(from, today)).totalRevenue, 0);
+      expect((await expenses(db)).single.amount, 700);
+      await db.close();
+    });
+
+    test('a penalty on a shipped order not synced here yet is refused', () async {
+      final db = await _db();
+      await expectLater(
+          OnlineOrderAccountingService(db).recordPenalty(
+              _order([_item('p1')], status: 'SHIPPED'), amount: 100, reason: 'Late shipping'),
+          throwsA(isA<OnlineOrderSaleException>()));
+      expect(await expenses(db), isEmpty);
       await db.close();
     });
 

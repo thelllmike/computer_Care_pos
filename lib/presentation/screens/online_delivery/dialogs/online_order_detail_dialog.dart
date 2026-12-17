@@ -668,8 +668,12 @@ Future<void> _addPenalty(
               ),
               const SizedBox(height: 8),
               Text(
-                'Saved as an expense (Online Returns & Penalties)'
-                '${order.awaitingSettlement ? ' and taken off the payout you expect from ${order.isDaraz ? 'Daraz' : 'the courier'}' : ''}.',
+                (order.isShippedOrDelivered
+                        ? 'Deducted from this order\'s sale (sales and profit go down)'
+                        : 'No sale on this order, so saved as an expense (Online Returns & Penalties)') +
+                    (order.awaitingSettlement
+                        ? ', and taken off the payout you expect from ${order.isDaraz ? 'Daraz' : 'the courier'}.'
+                        : '.'),
                 style: const TextStyle(fontSize: 12),
               ),
             ],

@@ -195,11 +195,37 @@ class OnlineOrderAccountingService {
     'Other',
   ];
 
-  /// A penalty charged on an order (by Daraz or the courier), as an expense.
-  /// Each penalty is a separate charge, so each gets its own expense.
-  Future<Expense> recordPenalty(OnlineOrderModel order,
-      {required double amount, required String reason, String? note, String? userId}) {
-    return db.expenseDao.createExpense(
+  /// Where a penalty will go: the order's sale if it is on this computer and
+  /// not returned, otherwise an expense. Throws if the sale should exist but
+  /// has not synced to this computer yet. Call before changing the server.
+  Future<String?> penaltySaleId(OnlineOrderModel order) async {
+    if (!order.isShippedOrDelivered) return null; // not sold (or returned/cancelled)
+    final saleId = OnlineOrderSaleService.saleIdFor(order);
+    final sale = await db.salesDao.getSaleById(saleId);
+    if (sale == null) {
+      throw const OnlineOrderSaleException(
+          'The sale for this order is not on this computer yet. Sync, then try again.');
+    }
+    return sale.status == 'RETURNED' ? null : saleId;
+  }
+
+  /// A penalty charged on an order (by Daraz or the courier). Taken off the
+  /// order's sale when it has one (lower sales and profit); otherwise, e.g. a
+  /// cancelled order, it is recorded as an expense.
+  Future<void> recordPenalty(OnlineOrderModel order,
+      {required double amount, required String reason, String? note, String? userId}) async {
+    final saleId = await penaltySaleId(order);
+    if (saleId != null) {
+      await db.salesDao.deductPenalty(
+        saleId: saleId,
+        amount: amount,
+        reason: '$reason${note != null && note.isNotEmpty ? ' ($note)' : ''}',
+        method: OnlineOrderSaleService.paymentMethodFor(order.paymentMethod),
+        by: userId,
+      );
+      return;
+    }
+    await db.expenseDao.createExpense(
       category: ExpenseCategory.onlineReturns.code,
       description: '$reason penalty on ${order.orderNumber}',
       amount: amount,
@@ -254,6 +280,20 @@ class OnlineOrderAccountingService {
           'The sale for this order is not on this computer yet. Sync, then try again.');
     }
     if (sale.status != 'RETURNED') {
+      // Penalties were taken off this sale; returning it removes the sale from
+      // the figures, so keep those penalties as an expense instead.
+      if (order.penaltyAmount > 0.009) {
+        await db.expenseDao.createExpense(
+          expenseId: '${order.id}:penalties',
+          category: ExpenseCategory.onlineReturns.code,
+          description: 'Penalties on returned order ${order.orderNumber}',
+          amount: order.penaltyAmount,
+          expenseDate: DateTime.now(),
+          referenceNumber: _ref(order),
+          vendor: order.isDaraz ? 'Daraz' : 'Courier',
+          createdBy: userId,
+        );
+      }
       await db.salesDao.returnSale(
         saleId: saleId,
         refundMethod: OnlineOrderSaleService.paymentMethodFor(order.paymentMethod),
