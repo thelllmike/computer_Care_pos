@@ -2,6 +2,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../core/utils/formatters.dart';
+import '../../../../data/models/online_order_model.dart';
 import '../../../providers/online_delivery/online_delivery_provider.dart';
 
 class CreateOnlineOrderDialog extends ConsumerStatefulWidget {
@@ -27,6 +28,13 @@ class _CreateOnlineOrderDialogState
   String _paymentMethod = 'CASH';
   bool _isPrepaid = false;
 
+  // Source & delivery cost
+  String _orderSource = 'DIRECT'; // DIRECT | DARAZ
+  final _platformRefController = TextEditingController();
+  DateTime? _shipByDate;
+  String _deliveryPaidBy = 'CUSTOMER'; // CUSTOMER | SHOP
+  final _shopDeliveryCostController = TextEditingController(text: '0');
+
   // Product search
   final _productSearchController = TextEditingController();
   List<Map<String, dynamic>> _productResults = [];
@@ -48,6 +56,8 @@ class _CreateOnlineOrderDialogState
     _notesController.dispose();
     _trackingController.dispose();
     _deliveryFeeController.dispose();
+    _platformRefController.dispose();
+    _shopDeliveryCostController.dispose();
     _productSearchController.dispose();
     _customerSearchController.dispose();
     super.dispose();
@@ -58,9 +68,24 @@ class _CreateOnlineOrderDialogState
       _lineItems.fold(0.0, (sum, i) => sum + i.totalPrice);
   double get _totalCost =>
       _lineItems.fold(0.0, (sum, i) => sum + i.totalCost);
-  double get _grossProfit => _subtotal - _totalCost;
-  double get _deliveryFee =>
-      double.tryParse(_deliveryFeeController.text) ?? 0.0;
+  double get _grossProfit => _subtotal - _totalCost - _shopDeliveryCost;
+  bool get _isDaraz => _orderSource == 'DARAZ';
+  bool get _shopPays => !_isDaraz && _deliveryPaidBy == 'SHOP';
+  bool get _isCod => !_isDaraz && _paymentMethod == 'COD';
+
+  /// Delivery added to the customer's bill (only when they pay it to us).
+  double get _deliveryFee => (_isDaraz || _shopPays)
+      ? 0.0
+      : (double.tryParse(_deliveryFeeController.text) ?? 0.0);
+  double get _shopDeliveryCost => _shopPays
+      ? (double.tryParse(_shopDeliveryCostController.text) ?? 0.0)
+      : 0.0;
+  String get _effectivePaymentMethod => _isDaraz ? 'DARAZ' : _paymentMethod;
+  bool get _effectivePrepaid => !_isDaraz && !_isCod && _isPrepaid;
+
+  /// "customerId|phone" key for the past-returns warning.
+  String get _historyKey =>
+      '${_selectedCustomerId ?? ''}|${_customerPhoneController.text.trim()}';
   double get _totalAmount => _subtotal + _deliveryFee;
 
   bool get _isFormValid =>
@@ -197,12 +222,17 @@ class _CreateOnlineOrderDialogState
           totalCost: _totalCost,
           grossProfit: _grossProfit,
           deliveryFee: _deliveryFee,
-          isPrepaid: _isPrepaid,
-          paidAmount: _isPrepaid ? _totalAmount : 0.0,
-          paymentMethod: _paymentMethod,
+          isPrepaid: _effectivePrepaid,
+          paidAmount: _effectivePrepaid ? _totalAmount : 0.0,
+          paymentMethod: _effectivePaymentMethod,
           notes: _notesController.text.isEmpty ? null : _notesController.text,
           trackingNumber: _trackingController.text,
           itemsData: itemsData,
+          orderSource: _orderSource,
+          platformOrderRef: _isDaraz ? _platformRefController.text : null,
+          shipByDate: _isDaraz ? _shipByDate : null,
+          deliveryPaidBy: _isDaraz ? 'CUSTOMER' : _deliveryPaidBy,
+          shopDeliveryCost: _shopDeliveryCost,
         );
   }
 
@@ -243,6 +273,40 @@ class _CreateOnlineOrderDialogState
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            // ── Order Source ────────────────────────────────────
+            _SourcePicker(
+              value: _orderSource,
+              onChanged: (v) => setState(() => _orderSource = v),
+            ),
+            if (_isDaraz) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: InfoLabel(
+                      label: 'Daraz Order Number',
+                      child: TextBox(
+                        controller: _platformRefController,
+                        placeholder: 'e.g. 204512345678901',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: InfoLabel(
+                      label: 'Ship By (Daraz deadline)',
+                      child: DatePicker(
+                        selected: _shipByDate,
+                        onChanged: (d) => setState(() =>
+                            _shipByDate = DateTime(d.year, d.month, d.day, 23, 59)),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 16),
+
             // ── Customer Section ─────────────────────────────────
             Text('Customer',
                 style: FluentTheme.of(context).typography.bodyStrong),
@@ -314,6 +378,7 @@ class _CreateOnlineOrderDialogState
                             child: TextBox(
                               controller: _customerPhoneController,
                               placeholder: '07X-XXXXXXX',
+                              onChanged: (_) => setState(() {}),
                             ),
                           ),
                         ),
@@ -328,6 +393,7 @@ class _CreateOnlineOrderDialogState
                         maxLines: 2,
                       ),
                     ),
+                    _CustomerHistoryWarning(historyKey: _historyKey),
                   ],
                 ),
               ),
@@ -474,45 +540,103 @@ class _CreateOnlineOrderDialogState
                 padding: const EdgeInsets.all(12),
                 child: Column(
                   children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: InfoLabel(
-                            label: 'Payment Method *',
-                            child: ComboBox<String>(
-                              value: _paymentMethod,
-                              isExpanded: true,
-                              items: const [
-                                ComboBoxItem(
-                                    value: 'CASH', child: Text('Cash')),
-                                ComboBoxItem(
-                                    value: 'BANK',
-                                    child: Text('Bank Transfer')),
-                                ComboBoxItem(
-                                    value: 'CARD', child: Text('Card')),
-                              ],
-                              onChanged: (v) {
-                                if (v != null) {
-                                  setState(() => _paymentMethod = v);
-                                }
-                              },
+                    if (_isDaraz)
+                      const InfoBar(
+                        title: Text('Daraz order'),
+                        content: Text(
+                            'The customer pays Daraz. Daraz pays you later, minus '
+                            'commission and fees — record that payout on the order '
+                            'when it arrives.'),
+                        severity: InfoBarSeverity.info,
+                        isLong: true,
+                      )
+                    else ...[
+                      Row(
+                        children: [
+                          Expanded(
+                            child: InfoLabel(
+                              label: 'Payment Method *',
+                              child: ComboBox<String>(
+                                value: _paymentMethod,
+                                isExpanded: true,
+                                items: const [
+                                  ComboBoxItem(
+                                      value: 'CASH', child: Text('Cash')),
+                                  ComboBoxItem(
+                                      value: 'COD',
+                                      child: Text('COD (courier collects)')),
+                                  ComboBoxItem(
+                                      value: 'BANK',
+                                      child: Text('Bank Transfer')),
+                                  ComboBoxItem(
+                                      value: 'CARD', child: Text('Card')),
+                                ],
+                                onChanged: (v) {
+                                  if (v != null) {
+                                    setState(() => _paymentMethod = v);
+                                  }
+                                },
+                              ),
                             ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: InfoLabel(
+                              label: 'Delivery Paid By',
+                              child: ComboBox<String>(
+                                value: _deliveryPaidBy,
+                                isExpanded: true,
+                                items: const [
+                                  ComboBoxItem(
+                                      value: 'CUSTOMER',
+                                      child: Text('Customer (added to bill)')),
+                                  ComboBoxItem(
+                                      value: 'SHOP',
+                                      child: Text('Shop (free delivery)')),
+                                ],
+                                onChanged: (v) {
+                                  if (v != null) {
+                                    setState(() => _deliveryPaidBy = v);
+                                  }
+                                },
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      if (_shopPays)
+                        InfoLabel(
+                          label: 'Courier Cost (shop pays — recorded as an expense)',
+                          child: TextBox(
+                            controller: _shopDeliveryCostController,
+                            placeholder: '0.00',
+                            keyboardType: TextInputType.number,
+                            onChanged: (_) => setState(() {}),
+                          ),
+                        )
+                      else
+                        InfoLabel(
+                          label: 'Delivery Fee (charged to customer)',
+                          child: TextBox(
+                            controller: _deliveryFeeController,
+                            placeholder: '0.00',
+                            keyboardType: TextInputType.number,
+                            onChanged: (_) => setState(() {}),
                           ),
                         ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: InfoLabel(
-                            label: 'Delivery Fee',
-                            child: TextBox(
-                              controller: _deliveryFeeController,
-                              placeholder: '0.00',
-                              keyboardType: TextInputType.number,
-                              onChanged: (_) => setState(() {}),
-                            ),
-                          ),
+                      if (_isCod) ...[
+                        const SizedBox(height: 12),
+                        const InfoBar(
+                          title: Text('Cash on delivery'),
+                          content: Text(
+                              'Call the customer to confirm before you ship. '
+                              'Record the courier payout on the order when it arrives.'),
+                          severity: InfoBarSeverity.warning,
+                          isLong: true,
                         ),
                       ],
-                    ),
+                    ],
                     const SizedBox(height: 12),
                     InfoLabel(
                       label: 'Courier Tracking Number (optional)',
@@ -528,12 +652,13 @@ class _CreateOnlineOrderDialogState
                     const SizedBox(height: 12),
                     Row(
                       children: [
-                        Checkbox(
-                          checked: _isPrepaid,
-                          onChanged: (v) =>
-                              setState(() => _isPrepaid = v ?? false),
-                          content: const Text('Order is prepaid'),
-                        ),
+                        if (!_isDaraz && !_isCod)
+                          Checkbox(
+                            checked: _isPrepaid,
+                            onChanged: (v) =>
+                                setState(() => _isPrepaid = v ?? false),
+                            content: const Text('Order is prepaid'),
+                          ),
                         const Spacer(),
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
@@ -541,6 +666,10 @@ class _CreateOnlineOrderDialogState
                             if (_deliveryFee > 0)
                               Text(
                                   'Delivery: ${Formatters.currency(_deliveryFee)}'),
+                            if (_shopDeliveryCost > 0)
+                              Text(
+                                  'Free delivery (costs you ${Formatters.currency(_shopDeliveryCost)})',
+                                  style: const TextStyle(fontSize: 12)),
                             Text(
                               'Total: ${Formatters.currency(_totalAmount)}',
                               style: const TextStyle(
@@ -737,6 +866,88 @@ class _LineItemRowState extends State<_LineItemRow> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+// ──────────────────────────────────────────────────────────────
+// Order source picker (Direct / Daraz)
+// ──────────────────────────────────────────────────────────────
+class _SourcePicker extends StatelessWidget {
+  final String value;
+  final ValueChanged<String> onChanged;
+
+  const _SourcePicker({required this.value, required this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    Widget option(String code, String label, IconData icon) {
+      final selected = value == code;
+      return ToggleButton(
+        checked: selected,
+        onChanged: (_) => onChanged(code),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14),
+            const SizedBox(width: 8),
+            Text(label),
+          ],
+        ),
+      );
+    }
+
+    return InfoLabel(
+      label: 'Order Source',
+      child: Row(
+        children: [
+          option('DIRECT', 'Direct (phone / Facebook / web)', FluentIcons.phone),
+          const SizedBox(width: 8),
+          option('DARAZ', 'Daraz', FluentIcons.shopping_cart),
+        ],
+      ),
+    );
+  }
+}
+
+// ──────────────────────────────────────────────────────────────
+// Warning when the customer has returned or cancelled before
+// ──────────────────────────────────────────────────────────────
+class _CustomerHistoryWarning extends ConsumerWidget {
+  final String historyKey; // "customerId|phone"
+
+  const _CustomerHistoryWarning({required this.historyKey});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final parts = historyKey.split('|');
+    final digits = parts[1].replaceAll(RegExp(r'[^0-9]'), '');
+    if (parts[0].isEmpty && digits.length < 9) return const SizedBox.shrink();
+
+    final async = ref.watch(customerProblemOrdersProvider(historyKey));
+    final orders = async.valueOrNull ?? const <OnlineOrderModel>[];
+    final returned = orders.where((o) => o.deliveryStatus == 'RETURNED').toList();
+    final cancelled = orders.length - returned.length;
+    if (returned.isEmpty && cancelled == 0) return const SizedBox.shrink();
+
+    final lost = returned.fold<double>(0, (a, o) => a + o.returnCost);
+    final parts2 = [
+      if (returned.isNotEmpty) '${returned.length} returned order(s)',
+      if (cancelled > 0) '$cancelled cancelled order(s)',
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: InfoBar(
+        title: const Text('This customer has returned orders before'),
+        content: Text(
+          '${parts2.join(' and ')}'
+          '${lost > 0 ? ', costing you ${Formatters.currency(lost)}' : ''}'
+          ' (${orders.take(3).map((o) => o.orderNumber).join(', ')}). '
+          'Ask for payment in advance, or at least the delivery fee, before shipping.',
+        ),
+        severity: returned.isNotEmpty ? InfoBarSeverity.error : InfoBarSeverity.warning,
+        isLong: true,
       ),
     );
   }

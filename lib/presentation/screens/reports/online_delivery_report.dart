@@ -35,7 +35,10 @@ class OnlineReportData {
   final ReportPeriod period;
   final List<OnlineOrderModel> orders; // in period
   final List<OnlineOrderModel> prevOrders; // previous period
-  OnlineReportData(this.period, this.orders, this.prevOrders);
+  final List<OnlineOrderItemModel> returnedItems; // items of returned orders in period
+  final List<OnlineOrderModel> payoutDue; // all orders still waiting for payout
+  OnlineReportData(this.period, this.orders, this.prevOrders,
+      {this.returnedItems = const [], this.payoutDue = const []});
 
   static double salesOf(Iterable<OnlineOrderModel> o) =>
       o.where((x) => _completed.contains(x.deliveryStatus)).fold(0.0, (a, x) => a + x.totalAmount);
@@ -49,6 +52,23 @@ class OnlineReportData {
       orders.where((o) => _open.contains(o.deliveryStatus)).fold(0.0, (a, o) => a + o.totalAmount);
   int get openCount => orders.where((o) => _open.contains(o.deliveryStatus)).length;
   int get lostCount => orders.where((o) => o.deliveryStatus == 'CANCELLED' || o.deliveryStatus == 'RETURNED').length;
+  List<OnlineOrderModel> get returned => orders.where((o) => o.deliveryStatus == 'RETURNED').toList();
+  double get returnCosts => returned.fold(0.0, (a, o) => a + o.returnCost);
+  double get fees => completed.fold(0.0, (a, o) => a + o.settlementFees);
+  double get shopDelivery =>
+      [...completed, ...returned].fold(0.0, (a, o) => a + (o.shopPaysDelivery ? o.shopDeliveryCost : 0));
+  /// Gross profit after fees, free-delivery costs and return losses.
+  double get netProfit =>
+      completed.fold(0.0, (a, o) => a + o.grossProfit + (o.shopPaysDelivery ? o.shopDeliveryCost : 0)) -
+      fees -
+      shopDelivery -
+      returnCosts;
+  double get payoutDueTotal => payoutDue.fold(0.0, (a, o) => a + o.expectedPayout);
+  double salesBy(String source) =>
+      completed.where((o) => o.orderSource == source).fold(0.0, (a, o) => a + o.totalAmount);
+  int returnsBy(String source) => returned.where((o) => o.orderSource == source).length;
+  double returnCostBy(String source) =>
+      returned.where((o) => o.orderSource == source).fold(0.0, (a, o) => a + o.returnCost);
   int get prevCompletedCount => prevOrders.where((o) => _completed.contains(o.deliveryStatus)).length;
 }
 
@@ -63,10 +83,15 @@ final onlineReportProvider = FutureProvider.family<OnlineReportData, String>((re
     return !d.isBefore(p.start) && !d.isAfter(p.end);
   }
 
+  final inPeriod = all.where((o) => inRange(o, period)).toList()
+    ..sort((a, b) => b.orderDate.compareTo(a.orderDate));
+  final returnedIds = inPeriod.where((o) => o.deliveryStatus == 'RETURNED').map((o) => o.id).toList();
   return OnlineReportData(
     period,
-    all.where((o) => inRange(o, period)).toList()..sort((a, b) => b.orderDate.compareTo(a.orderDate)),
+    inPeriod,
     all.where((o) => inRange(o, prev)).toList(),
+    returnedItems: await service.fetchItemsForOrders(returnedIds),
+    payoutDue: all.where((o) => o.isShippedOrDelivered && o.awaitingSettlement).toList(),
   );
 });
 
@@ -152,6 +177,49 @@ class _OnlineDeliveryReportState extends ConsumerState<OnlineDeliveryReport> {
                     const SizedBox(width: 12),
                     Expanded(child: KpiTile(title: 'Open orders', value: '${d.openCount}', note: '${Formatters.currency(d.openValue)} not yet shipped')),
                   ])),
+                  const SizedBox(height: 12),
+                  IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    Expanded(child: KpiTile(title: 'Net profit after costs', value: Formatters.currency(d.netProfit), note: 'After fees, free delivery and returns')),
+                    const SizedBox(width: 12),
+                    Expanded(child: KpiTile(title: 'Lost to returns', value: Formatters.currency(d.returnCosts), note: '${d.returned.length} returned · penalties + return shipping')),
+                    const SizedBox(width: 12),
+                    Expanded(child: KpiTile(title: 'Daraz / COD fees', value: Formatters.currency(d.fees), note: 'Free delivery paid: ${Formatters.currency(d.shopDelivery)}')),
+                    const SizedBox(width: 12),
+                    Expanded(child: KpiTile(title: 'Waiting for payout', value: Formatters.currency(d.payoutDueTotal), note: '${d.payoutDue.length} order(s), all dates')),
+                  ])),
+                  const SizedBox(height: 16),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: ChartCard(
+                          title: 'Daraz vs Direct',
+                          subtitle: 'Sales and returns in this period',
+                          child: HBarList(
+                            color: c.series1,
+                            items: [
+                              for (final (code, name) in const [('DIRECT', 'Direct'), ('DARAZ', 'Daraz')])
+                                if (d.salesBy(code) > 0 || d.returnsBy(code) > 0)
+                                  HBarItem(name, d.salesBy(code), Formatters.currency(d.salesBy(code)),
+                                      subLabel: '${d.returnsBy(code)} returned · lost ${Formatters.currency(d.returnCostBy(code))}'),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: ChartCard(
+                          title: 'Most returned products',
+                          subtitle: 'Units on returned orders',
+                          child: HBarList(
+                            color: c.series3,
+                            emptyText: 'No returns in this period',
+                            items: _topReturned(d.returnedItems),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                   const SizedBox(height: 16),
                   ChartCard(
                     title: 'Online sales trend',
@@ -213,6 +281,18 @@ class _OnlineDeliveryReportState extends ConsumerState<OnlineDeliveryReport> {
       ),
     );
   }
+}
+
+List<HBarItem> _topReturned(List<OnlineOrderItemModel> items) {
+  final qty = <String, int>{};
+  for (final i in items) {
+    final name = i.productName ?? i.productId;
+    qty[name] = (qty[name] ?? 0) + i.quantity;
+  }
+  final sorted = qty.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+  return [
+    for (final e in sorted.take(8)) HBarItem(e.key, e.value.toDouble(), '${e.value}'),
+  ];
 }
 
 class _OrdersTable extends StatelessWidget {

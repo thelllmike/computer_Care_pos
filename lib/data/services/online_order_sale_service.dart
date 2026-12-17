@@ -1,5 +1,6 @@
 import '../../core/enums/payment_method.dart';
 import '../local/daos/sales_dao.dart';
+import '../local/tables/expenses_table.dart';
 import '../local/database/app_database.dart';
 import '../models/online_order_model.dart';
 
@@ -30,7 +31,9 @@ class OnlineOrderSaleService {
         return PaymentMethod.bankTransfer;
       case 'CHEQUE':
         return PaymentMethod.cheque;
-      default:
+      case 'DARAZ': // Daraz pays out to the bank account
+        return PaymentMethod.bankTransfer;
+      default: // CASH, COD (courier hands over cash)
         return PaymentMethod.cash;
     }
   }
@@ -53,7 +56,7 @@ class OnlineOrderSaleService {
           customerId: order.customerId,
         ),
     ];
-    if (order.deliveryFee > 0) {
+    if (order.deliveryFee > 0 && !order.shopPaysDelivery) {
       lines.add(CartItem(
         productId: serviceChargeId(deliveryFeeLabel),
         productName: deliveryFeeLabel,
@@ -148,6 +151,106 @@ class OnlineOrderSaleService {
       if (order.notes != null && order.notes!.trim().isNotEmpty) order.notes!.trim(),
     ];
     return parts.join(' · ');
+  }
+}
+
+/// The money side of an online order that is not part of the sale itself:
+/// delivery the shop pays for, fees kept by Daraz or the courier, and returns.
+/// Each cost is an expense with a fixed id per order, so pressing a button
+/// again never records it twice.
+class OnlineOrderAccountingService {
+  final AppDatabase db;
+
+  OnlineOrderAccountingService(this.db);
+
+  static String deliveryExpenseId(String orderId) => '$orderId:delivery';
+  static String feesExpenseId(String orderId) => '$orderId:fees';
+  static String returnExpenseId(String orderId) => '$orderId:return';
+
+  static String _ref(OnlineOrderModel o) => [
+        o.orderNumber,
+        if (o.platformOrderRef != null && o.platformOrderRef!.isNotEmpty) o.platformOrderRef!,
+      ].join(' / ');
+
+  /// Delivery the shop pays the courier for (free delivery to the customer).
+  Future<Expense?> recordShopDeliveryCost(OnlineOrderModel order, {String? userId}) async {
+    if (!order.shopPaysDelivery || order.shopDeliveryCost <= 0.009) return null;
+    return db.expenseDao.createExpense(
+      expenseId: deliveryExpenseId(order.id),
+      category: ExpenseCategory.onlineDelivery.code,
+      description: 'Delivery for online order ${order.orderNumber}',
+      amount: order.shopDeliveryCost,
+      expenseDate: DateTime.now(),
+      referenceNumber: _ref(order),
+      vendor: order.isDaraz ? 'Daraz' : 'Courier',
+      createdBy: userId,
+    );
+  }
+
+  /// Fees kept back from a payout: what we expected minus what arrived.
+  static double feesFor(OnlineOrderModel order, double received) {
+    final fees = order.expectedPayout - received;
+    return fees > 0.009 ? double.parse(fees.toStringAsFixed(2)) : 0;
+  }
+
+  /// Records the fees on a COD / Daraz payout as an expense. Returns the fees.
+  Future<double> recordSettlement(OnlineOrderModel order, double received,
+      {String? userId}) async {
+    final fees = feesFor(order, received);
+    if (fees > 0) {
+      await db.expenseDao.createExpense(
+        expenseId: feesExpenseId(order.id),
+        category: ExpenseCategory.onlineFees.code,
+        description: '${order.isDaraz ? 'Daraz' : 'COD'} fees on ${order.orderNumber}',
+        amount: fees,
+        expenseDate: DateTime.now(),
+        referenceNumber: _ref(order),
+        vendor: order.isDaraz ? 'Daraz' : 'Courier',
+        notes: 'Expected ${order.expectedPayout.toStringAsFixed(2)}, '
+            'received ${received.toStringAsFixed(2)}',
+        createdBy: userId,
+      );
+    }
+    return fees;
+  }
+
+  /// Returns a shipped order: the POS sale is returned (stock and serials go
+  /// back in, the payment is reversed) and the penalty / return shipping is
+  /// recorded as an expense.
+  Future<void> returnOrder(OnlineOrderModel order,
+      {required double cost, String? reason, String? userId}) async {
+    if (!order.isShippedOrDelivered) {
+      throw const OnlineOrderSaleException(
+          'Only shipped or delivered orders can be returned. Cancel it instead.');
+    }
+    final saleId = OnlineOrderSaleService.saleIdFor(order);
+    final sale = await db.salesDao.getSaleById(saleId);
+    if (sale == null) {
+      throw const OnlineOrderSaleException(
+          'The sale for this order is not on this computer yet. Sync, then try again.');
+    }
+    if (sale.status != 'RETURNED') {
+      await db.salesDao.returnSale(
+        saleId: saleId,
+        refundMethod: OnlineOrderSaleService.paymentMethodFor(order.paymentMethod),
+        reason: 'Online order ${order.orderNumber} returned'
+            '${reason != null && reason.trim().isNotEmpty ? ': ${reason.trim()}' : ''}',
+        returnedBy: userId,
+      );
+    }
+    if (cost > 0.009) {
+      await db.expenseDao.createExpense(
+        expenseId: returnExpenseId(order.id),
+        category: ExpenseCategory.onlineReturns.code,
+        description: 'Return of online order ${order.orderNumber}',
+        amount: cost,
+        expenseDate: DateTime.now(),
+        referenceNumber: _ref(order),
+        vendor: order.isDaraz ? 'Daraz' : 'Courier',
+        notes: reason,
+        createdBy: userId,
+      );
+    }
   }
 }
 

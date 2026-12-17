@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:cp_pos/core/enums/payment_method.dart';
 import 'package:cp_pos/data/local/database/app_database.dart';
 import 'package:cp_pos/data/models/online_order_model.dart';
+import 'package:cp_pos/data/services/online_delivery_service.dart';
 import 'package:cp_pos/data/services/online_order_sale_service.dart';
 
 OnlineOrderItemModel _item(String productId,
@@ -44,7 +45,10 @@ OnlineOrderModel _order(List<OnlineOrderItemModel> items,
     {double deliveryFee = 0,
     String paymentMethod = 'CASH',
     String? customerId,
-    String status = 'PACKED'}) {
+    String status = 'PACKED',
+    String source = 'DIRECT',
+    String deliveryPaidBy = 'CUSTOMER',
+    double shopDeliveryCost = 0}) {
   final subtotal = items.fold<double>(0, (s, i) => s + i.totalPrice);
   return OnlineOrderModel(
     id: 'order-1',
@@ -68,6 +72,10 @@ OnlineOrderModel _order(List<OnlineOrderItemModel> items,
     stockDeducted: false,
     salesCreated: false,
     createdAt: DateTime.now(),
+    orderSource: source,
+    deliveryPaidBy: deliveryPaidBy,
+    shopDeliveryCost: shopDeliveryCost,
+    platformOrderRef: source == 'DARAZ' ? 'DZ-555' : null,
     items: items,
   );
 }
@@ -216,5 +224,104 @@ void main() {
     expect(OnlineOrderSaleService.paymentMethodFor('CARD').code, 'CARD');
     expect(OnlineOrderSaleService.paymentMethodFor('BANK').code, 'BANK_TRANSFER');
     expect(OnlineOrderSaleService.paymentMethodFor('COD').code, 'CASH');
+    expect(OnlineOrderSaleService.paymentMethodFor('DARAZ').code, 'BANK_TRANSFER');
+  });
+
+  group('delivery cost, payouts and returns', () {
+    Future<List<Expense>> expenses(AppDatabase db) => db.expenseDao.getAllExpenses();
+
+    test('free delivery: customer is not charged, shop cost is one expense', () async {
+      final db = await _db();
+      final order = _order([_item('p1', qty: 1, price: 1000)],
+          deliveryFee: 350, deliveryPaidBy: 'SHOP', shopDeliveryCost: 400);
+
+      final sale = await OnlineOrderSaleService(db).recordSale(order);
+      expect(sale.totalAmount, 1000); // no delivery line on the bill
+
+      final acc = OnlineOrderAccountingService(db);
+      await acc.recordShopDeliveryCost(order);
+      await acc.recordShopDeliveryCost(order); // retry
+      final e = await expenses(db);
+      expect(e.single.amount, 400);
+      expect(e.single.category, 'ONLINE_DELIVERY');
+
+      // Customer pays delivery: no expense
+      final db2 = await _db();
+      expect(await OnlineOrderAccountingService(db2)
+          .recordShopDeliveryCost(_order([_item('p1')], deliveryFee: 350)), isNull);
+      expect(await expenses(db2), isEmpty);
+      await db.close();
+      await db2.close();
+    });
+
+    test('a Daraz payout records what Daraz kept as fees, once', () async {
+      final db = await _db();
+      final order = _order([_item('p1', qty: 2, price: 5000)], source: 'DARAZ');
+      final acc = OnlineOrderAccountingService(db);
+
+      expect(await acc.recordSettlement(order, 8650), 1350);
+      await acc.recordSettlement(order, 8650);
+      final e = await expenses(db);
+      expect(e.single.amount, 1350);
+      expect(e.single.category, 'ONLINE_FEES');
+      expect(e.single.referenceNumber, contains('DZ-555'));
+
+      // Full amount received: no fee expense
+      final db2 = await _db();
+      expect(await OnlineOrderAccountingService(db2).recordSettlement(order, 10000), 0);
+      expect(await expenses(db2), isEmpty);
+      await db.close();
+      await db2.close();
+    });
+
+    test('returning a shipped order puts stock and serials back and records the penalty', () async {
+      final db = await _db();
+      final packed = _order([
+        _item('p1', qty: 2, price: 1000, cost: 600),
+        _item('lap', qty: 1, price: 150000, cost: 100000, serial: true, serialIds: ['s1']),
+      ], paymentMethod: 'COD', source: 'DARAZ');
+      await OnlineOrderSaleService(db).recordSale(packed);
+      expect((await db.inventoryDao.getInventoryByProductId('p1'))!.quantityOnHand, 8);
+
+      final shipped = _order(packed.items, paymentMethod: 'COD', source: 'DARAZ', status: 'SHIPPED');
+      final acc = OnlineOrderAccountingService(db);
+      await acc.returnOrder(shipped, cost: 750, reason: 'Customer refused');
+      await acc.returnOrder(shipped, cost: 750, reason: 'Customer refused'); // retry
+
+      expect((await db.inventoryDao.getInventoryByProductId('p1'))!.quantityOnHand, 10);
+      expect((await db.inventoryDao.getInventoryByProductId('lap'))!.quantityOnHand, 2);
+      final s1 = await (db.select(db.serialNumbers)..where((t) => t.id.equals('s1'))).getSingle();
+      expect(s1.status, 'IN_STOCK');
+
+      final sale = (await db.salesDao.getSaleById(packed.id))!;
+      expect(sale.status, 'RETURNED');
+      expect((await db.salesDao.getSalesSummary(from, today)).totalRevenue, 0);
+
+      final e = await expenses(db);
+      expect(e.single.amount, 750);
+      expect(e.single.category, 'ONLINE_RETURNS');
+      await db.close();
+    });
+
+    test('an order that was never shipped cannot be returned', () async {
+      final db = await _db();
+      await expectLater(
+          OnlineOrderAccountingService(db).returnOrder(_order([_item('p1')]), cost: 0),
+          throwsA(isA<OnlineOrderSaleException>()));
+      await expectLater(
+          OnlineOrderAccountingService(db)
+              .returnOrder(_order([_item('p1')], status: 'DELIVERED'), cost: 0),
+          throwsA(isA<OnlineOrderSaleException>())); // sale not on this computer
+      await db.close();
+    });
+
+    test('Daraz and COD orders wait for a payout, others do not', () {
+      String st(String src, String pm) =>
+          OnlineDeliveryService.settlementStatusFor(orderSource: src, paymentMethod: pm);
+      expect(st('DARAZ', 'DARAZ'), 'PENDING');
+      expect(st('DIRECT', 'COD'), 'PENDING');
+      expect(st('DIRECT', 'CASH'), 'NONE');
+      expect(st('DIRECT', 'BANK'), 'NONE');
+    });
   });
 }

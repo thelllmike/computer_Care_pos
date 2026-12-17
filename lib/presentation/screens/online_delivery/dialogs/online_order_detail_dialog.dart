@@ -25,6 +25,8 @@ class OnlineOrderDetailDialog extends ConsumerWidget {
           String msg = 'Order updated successfully.';
           if (data != null && data['invoice_number'] != null) {
             msg = 'Order shipped. Invoice: ${data['invoice_number']}';
+          } else if (data != null && data['message'] != null) {
+            msg = data['message'] as String;
           }
           return InfoBar(
             title: const Text('Success'),
@@ -87,6 +89,17 @@ class OnlineOrderDetailDialog extends ConsumerWidget {
                       _DetailRow(
                           label: 'Address',
                           value: order.customerAddress),
+                      _DetailRow(label: 'Source', value: order.sourceLabel),
+                      if (order.platformOrderRef != null)
+                        _DetailRow(
+                            label: 'Daraz Order',
+                            value: order.platformOrderRef!),
+                      if (order.shipByDate != null)
+                        _DetailRow(
+                            label: 'Ship By',
+                            value: Formatters.date(order.shipByDate!.toLocal()) +
+                                (order.isLateToShip ? '  — LATE, ship now' : ''),
+                            bold: order.isLateToShip),
                       _DetailRow(
                           label: 'Order Date',
                           value:
@@ -232,8 +245,22 @@ class OnlineOrderDetailDialog extends ConsumerWidget {
                           bold: true),
                       _DetailRow(
                           label: 'Payment',
-                          value: order.paymentMethod +
+                          value: paymentLabel(order.paymentMethod) +
                               (order.isPrepaid ? ' (Prepaid)' : '')),
+                      if (order.shopPaysDelivery)
+                        _DetailRow(
+                            label: 'Delivery',
+                            value: 'Free to customer — shop pays '
+                                '${Formatters.currency(order.shopDeliveryCost)}'),
+                      if (order.settlementStatus != 'NONE')
+                        _DetailRow(
+                            label: 'Payout',
+                            value: order.awaitingSettlement
+                                ? 'Waiting for ${order.isDaraz ? 'Daraz' : 'courier'} — '
+                                    '${Formatters.currency(order.expectedPayout)} expected'
+                                : 'Received ${Formatters.currency(order.settledAmount)}'
+                                    '${order.settlementFees > 0 ? ' (fees ${Formatters.currency(order.settlementFees)})' : ''}'
+                                    '${order.settledAt != null ? ' on ${Formatters.date(order.settledAt!.toLocal())}' : ''}'),
                     ],
                   ),
                 ),
@@ -262,6 +289,27 @@ class OnlineOrderDetailDialog extends ConsumerWidget {
                           _DetailRow(
                               label: 'Linked Sale',
                               value: order.linkedSaleId!),
+                      ],
+                    ),
+                  ),
+                ],
+
+                if (order.deliveryStatus == 'RETURNED') ...[
+                  const SizedBox(height: 12),
+                  _SectionCard(
+                    title: 'Return',
+                    child: Column(
+                      children: [
+                        if (order.returnedAt != null)
+                          _DetailRow(
+                              label: 'Returned',
+                              value: Formatters.dateTime(order.returnedAt!.toLocal())),
+                        _DetailRow(
+                            label: 'Return Cost',
+                            value: Formatters.currency(order.returnCost),
+                            bold: true),
+                        if (order.returnReason != null)
+                          _DetailRow(label: 'Reason', value: order.returnReason!),
                       ],
                     ),
                   ),
@@ -399,6 +447,23 @@ class OnlineOrderDetailDialog extends ConsumerWidget {
         break;
     }
 
+    if (order.isShippedOrDelivered && order.awaitingSettlement) {
+      buttons.add(Button(
+        onPressed: isLoading ? null : () => _recordPayout(context, ref, order),
+        child: const Text('Record Payout'),
+      ));
+    }
+    if (order.isShippedOrDelivered) {
+      buttons.add(Button(
+        style: ButtonStyle(
+            backgroundColor: WidgetStateProperty.all(
+                const Color(0xFF8B4513).withValues(alpha: 0.1))),
+        onPressed: isLoading ? null : () => _returnOrder(context, ref, order),
+        child: const Text('Returned / Failed',
+            style: TextStyle(color: Color(0xFFB5651D))),
+      ));
+    }
+
     return buttons;
   }
 
@@ -464,6 +529,154 @@ class OnlineOrderDetailDialog extends ConsumerWidget {
 // ──────────────────────────────────────────────────────────────
 // Helper widgets
 // ──────────────────────────────────────────────────────────────
+String paymentLabel(String code) {
+  switch (code) {
+    case 'COD':
+      return 'Cash on delivery';
+    case 'DARAZ':
+      return 'Paid via Daraz';
+    case 'BANK':
+    case 'BANK_TRANSFER':
+      return 'Bank transfer';
+    case 'CARD':
+      return 'Card';
+    case 'CASH':
+      return 'Cash';
+    default:
+      return code;
+  }
+}
+
+/// Asks how much actually arrived from Daraz / the courier.
+Future<void> _recordPayout(
+    BuildContext context, WidgetRef ref, OnlineOrderModel order) async {
+  final controller =
+      TextEditingController(text: order.expectedPayout.toStringAsFixed(2));
+  final who = order.isDaraz ? 'Daraz' : 'the courier';
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, setState) {
+        final received = double.tryParse(controller.text) ?? 0;
+        final fees = order.expectedPayout - received;
+        return ContentDialog(
+          title: const Text('Record Payout'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Order total: ${Formatters.currency(order.expectedPayout)}'),
+              const SizedBox(height: 12),
+              InfoLabel(
+                label: 'Amount received from $who',
+                child: TextBox(
+                  controller: controller,
+                  autofocus: true,
+                  keyboardType: TextInputType.number,
+                  onChanged: (_) => setState(() {}),
+                ),
+              ),
+              const SizedBox(height: 8),
+              if (fees > 0.009)
+                Text(
+                  'Fees kept by $who: ${Formatters.currency(fees)} — '
+                  'saved as an expense (Daraz / COD Fees).',
+                  style: const TextStyle(fontSize: 12),
+                ),
+            ],
+          ),
+          actions: [
+            Button(
+                child: const Text('Cancel'),
+                onPressed: () => Navigator.pop(dialogContext, false)),
+            FilledButton(
+                onPressed: received <= 0
+                    ? null
+                    : () => Navigator.pop(dialogContext, true),
+                child: const Text('Save')),
+          ],
+        );
+      },
+    ),
+  );
+  if (ok != true) return;
+  final received = double.tryParse(controller.text) ?? 0;
+  await ref.read(onlineOrderActionProvider.notifier).markSettled(order.id, received);
+}
+
+/// Returned / failed delivery: stock back in, cost recorded.
+Future<void> _returnOrder(
+    BuildContext context, WidgetRef ref, OnlineOrderModel order) async {
+  final costController = TextEditingController(text: '0');
+  String reason = 'Customer refused / not available';
+  final reasonController = TextEditingController();
+  const reasons = [
+    'Customer refused / not available',
+    'Wrong address / could not deliver',
+    'Customer returned item',
+    'Damaged in delivery',
+    'Wrong item sent',
+    'Other',
+  ];
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, setState) => ContentDialog(
+        title: Text('Return ${order.orderNumber}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+                'The items and serial numbers go back into stock and the sale '
+                'is reversed. Check the items before you continue.'),
+            const SizedBox(height: 12),
+            InfoLabel(
+              label: 'Reason',
+              child: ComboBox<String>(
+                value: reason,
+                isExpanded: true,
+                items: [
+                  for (final r in reasons) ComboBoxItem(value: r, child: Text(r)),
+                ],
+                onChanged: (v) => setState(() => reason = v ?? reason),
+              ),
+            ),
+            if (reason == 'Other') ...[
+              const SizedBox(height: 8),
+              TextBox(controller: reasonController, placeholder: 'Reason'),
+            ],
+            const SizedBox(height: 12),
+            InfoLabel(
+              label: order.isDaraz
+                  ? 'Daraz penalty + return shipping (what this return cost you)'
+                  : 'Return shipping / courier charge (what this return cost you)',
+              child: TextBox(
+                controller: costController,
+                keyboardType: TextInputType.number,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          Button(
+              child: const Text('Cancel'),
+              onPressed: () => Navigator.pop(dialogContext, false)),
+          FilledButton(
+              child: const Text('Return Order'),
+              onPressed: () => Navigator.pop(dialogContext, true)),
+        ],
+      ),
+    ),
+  );
+  if (ok != true) return;
+  final cost = double.tryParse(costController.text) ?? 0;
+  final why = reason == 'Other' ? reasonController.text.trim() : reason;
+  await ref
+      .read(onlineOrderActionProvider.notifier)
+      .returnOrder(order.id, returnCost: cost < 0 ? 0 : cost, reason: why);
+}
+
 /// Asks for the courier tracking number (optional), saves it, then ships.
 Future<void> _shipWithTracking(
     BuildContext context, WidgetRef ref, OnlineOrderModel order) async {

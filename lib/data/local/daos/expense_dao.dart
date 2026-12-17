@@ -51,8 +51,13 @@ class ExpenseDao extends DatabaseAccessor<AppDatabase> with _$ExpenseDaoMixin {
     String? vendor,
     String? notes,
     String? createdBy,
+    String? expenseId, // Fixed id so a retry never records the same cost twice
   }) async {
-    final id = _uuid.v4();
+    final id = expenseId ?? _uuid.v4();
+    if (expenseId != null) {
+      final existing = await getExpenseById(expenseId);
+      if (existing != null) return existing;
+    }
     final now = DateTime.now();
 
     // Retry up to 5 times in case of duplicate expense number

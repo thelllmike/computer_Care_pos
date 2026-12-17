@@ -498,6 +498,12 @@ class _ExpenseTile extends StatelessWidget {
         return FluentIcons.repair;
       case ExpenseCategory.transport:
         return FluentIcons.car;
+      case ExpenseCategory.onlineDelivery:
+        return FluentIcons.delivery_truck;
+      case ExpenseCategory.onlineFees:
+        return FluentIcons.money;
+      case ExpenseCategory.onlineReturns:
+        return FluentIcons.return_to_session;
       case ExpenseCategory.other:
         return FluentIcons.money;
     }
