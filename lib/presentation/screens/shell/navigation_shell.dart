@@ -1,7 +1,11 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../../core/constants/app_constants.dart';
 import '../../../core/enums/user_role.dart';
+import '../../../services/update/update_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../providers/auth/auth_provider.dart';
 import '../../providers/core/connectivity_provider.dart';
@@ -73,6 +77,8 @@ class NavigationShell extends ConsumerWidget {
         actions: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
+            // New version available
+            const _UpdateButton(),
             // Sync status indicator
             _SyncStatusIndicator(isOnline: isOnline),
             const SizedBox(width: 16),
@@ -327,6 +333,85 @@ class _SyncStatusIndicator extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+// ──────────────────────────────────────────────────────────────
+// "Update available" button: checks GitHub Releases once at start
+// and every 6 hours while the app is open.
+// ──────────────────────────────────────────────────────────────
+final appUpdateProvider = StreamProvider<AppUpdate?>((ref) async* {
+  while (true) {
+    yield await UpdateService.check();
+    await Future<void>.delayed(const Duration(hours: 6));
+  }
+});
+
+class _UpdateButton extends ConsumerWidget {
+  const _UpdateButton();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final update = ref.watch(appUpdateProvider).valueOrNull;
+    if (update == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(right: 16),
+      child: FilledButton(
+        onPressed: () => _showUpdateDialog(context, update),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(FluentIcons.download, size: 14),
+            const SizedBox(width: 6),
+            Text('Update ${update.version}'),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static void _showUpdateDialog(BuildContext context, AppUpdate update) {
+    showDialog(
+      context: context,
+      builder: (dialogContext) => ContentDialog(
+        constraints: const BoxConstraints(maxWidth: 560),
+        title: Text('Version ${update.version} is available'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('You have version ${AppConstants.appVersion}.'),
+              if (update.notes.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(update.notes),
+              ],
+              const SizedBox(height: 12),
+              const Text(
+                'Download and run the installer. Your data is kept — it is '
+                'stored on this computer and in the cloud. Close the POS '
+                'before installing.',
+                style: TextStyle(fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          Button(
+            child: const Text('Later'),
+            onPressed: () => Navigator.pop(dialogContext),
+          ),
+          FilledButton(
+            child: const Text('Download'),
+            onPressed: () {
+              launchUrl(Uri.parse(update.downloadUrl),
+                  mode: LaunchMode.externalApplication);
+              Navigator.pop(dialogContext);
+            },
+          ),
+        ],
       ),
     );
   }
