@@ -41,12 +41,12 @@ class OnlineReportData {
       {this.returnedItems = const [], this.payoutDue = const []});
 
   static double salesOf(Iterable<OnlineOrderModel> o) =>
-      o.where((x) => _completed.contains(x.deliveryStatus)).fold(0.0, (a, x) => a + x.totalAmount);
+      o.where((x) => _completed.contains(x.deliveryStatus)).fold(0.0, (a, x) => a + x.netSale);
 
   List<OnlineOrderModel> get completed => orders.where((o) => _completed.contains(o.deliveryStatus)).toList();
   double get sales => salesOf(orders);
   double get prevSales => salesOf(prevOrders);
-  double get profit => completed.fold(0.0, (a, o) => a + o.grossProfit);
+  double get profit => completed.fold(0.0, (a, o) => a + o.netProfit);
   double get deliveryFees => completed.fold(0.0, (a, o) => a + o.deliveryFee);
   double get openValue =>
       orders.where((o) => _open.contains(o.deliveryStatus)).fold(0.0, (a, o) => a + o.totalAmount);
@@ -54,20 +54,24 @@ class OnlineReportData {
   int get lostCount => orders.where((o) => o.deliveryStatus == 'CANCELLED' || o.deliveryStatus == 'RETURNED').length;
   List<OnlineOrderModel> get returned => orders.where((o) => o.deliveryStatus == 'RETURNED').toList();
   double get returnCosts => returned.fold(0.0, (a, o) => a + o.returnCost);
-  double get penalties => orders.fold(0.0, (a, o) => a + o.penaltyAmount);
+  /// Penalties taken off sales (already in [sales] and [profit]).
+  double get salePenalties => completed.fold(0.0, (a, o) => a + o.penaltyAmount);
+  /// Penalties on orders with no sale (returned, cancelled…): a loss on top.
+  double get otherPenalties =>
+      orders.where((o) => !_completed.contains(o.deliveryStatus)).fold(0.0, (a, o) => a + o.penaltyAmount);
   double get fees => completed.fold(0.0, (a, o) => a + o.settlementFees);
   double get shopDelivery =>
       [...completed, ...returned].fold(0.0, (a, o) => a + (o.shopPaysDelivery ? o.shopDeliveryCost : 0));
   /// Gross profit after fees, free-delivery costs and return losses.
   double get netProfit =>
-      completed.fold(0.0, (a, o) => a + o.grossProfit + (o.shopPaysDelivery ? o.shopDeliveryCost : 0)) -
+      completed.fold(0.0, (a, o) => a + o.netProfit + (o.shopPaysDelivery ? o.shopDeliveryCost : 0)) -
       fees -
       shopDelivery -
       returnCosts -
-      penalties;
+      otherPenalties;
   double get payoutDueTotal => payoutDue.fold(0.0, (a, o) => a + o.expectedPayout);
   double salesBy(String source) =>
-      completed.where((o) => o.orderSource == source).fold(0.0, (a, o) => a + o.totalAmount);
+      completed.where((o) => o.orderSource == source).fold(0.0, (a, o) => a + o.netSale);
   int returnsBy(String source) => returned.where((o) => o.orderSource == source).length;
   double returnCostBy(String source) =>
       returned.where((o) => o.orderSource == source).fold(0.0, (a, o) => a + o.returnCost);
@@ -156,7 +160,7 @@ class _OnlineDeliveryReportState extends ConsumerState<OnlineDeliveryReport> {
                 final i = index[b];
                 if (i == null) continue;
                 ordersPerBucket[i] += 1;
-                if (_completed.contains(o.deliveryStatus)) salesPerBucket[i] += o.totalAmount;
+                if (_completed.contains(o.deliveryStatus)) salesPerBucket[i] += o.netSale;
               }
               final labels = buckets.map((b) => axisLabel(b, p.monthly)).toList();
               final tips = buckets.map((b) => tooltipLabel(b, p.monthly)).toList();
@@ -171,11 +175,11 @@ class _OnlineDeliveryReportState extends ConsumerState<OnlineDeliveryReport> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                    Expanded(child: KpiTile(title: 'Online sales (shipped + delivered)', value: Formatters.currency(d.sales), current: d.sales, previous: d.prevSales)),
+                    Expanded(child: KpiTile(title: 'Online sales (after penalties)', value: Formatters.currency(d.sales), current: d.sales, previous: d.prevSales)),
                     const SizedBox(width: 12),
                     Expanded(child: KpiTile(title: 'Completed orders', value: '${d.completed.length}', current: d.completed.length.toDouble(), previous: d.prevCompletedCount.toDouble())),
                     const SizedBox(width: 12),
-                    Expanded(child: KpiTile(title: 'Gross profit', value: Formatters.currency(d.profit), note: 'Delivery fees: ${Formatters.currency(d.deliveryFees)}')),
+                    Expanded(child: KpiTile(title: 'Gross profit', value: Formatters.currency(d.profit), note: 'After penalties · delivery fees: ${Formatters.currency(d.deliveryFees)}')),
                     const SizedBox(width: 12),
                     Expanded(child: KpiTile(title: 'Open orders', value: '${d.openCount}', note: '${Formatters.currency(d.openValue)} not yet shipped')),
                   ])),
@@ -183,7 +187,7 @@ class _OnlineDeliveryReportState extends ConsumerState<OnlineDeliveryReport> {
                   IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                     Expanded(child: KpiTile(title: 'Net profit after costs', value: Formatters.currency(d.netProfit), note: 'After fees, free delivery and returns')),
                     const SizedBox(width: 12),
-                    Expanded(child: KpiTile(title: 'Lost to returns & penalties', value: Formatters.currency(d.returnCosts + d.penalties), note: '${d.returned.length} returned · other penalties ${Formatters.currency(d.penalties)}')),
+                    Expanded(child: KpiTile(title: 'Lost to returns & penalties', value: Formatters.currency(d.returnCosts + d.otherPenalties + d.salePenalties), note: '${Formatters.currency(d.salePenalties)} taken off sales · ${d.returned.length} returned')),
                     const SizedBox(width: 12),
                     Expanded(child: KpiTile(title: 'Daraz / COD fees', value: Formatters.currency(d.fees), note: 'Free delivery paid: ${Formatters.currency(d.shopDelivery)}')),
                     const SizedBox(width: 12),
@@ -334,7 +338,7 @@ class _OrdersTable extends StatelessWidget {
           Text(Formatters.date(o.orderDate.toLocal()), style: cell),
           Text(o.displayCustomerName, style: cell, maxLines: 1, overflow: TextOverflow.ellipsis),
           Text(o.trackingNumber ?? '—', style: cell, maxLines: 1, overflow: TextOverflow.ellipsis),
-          Text(Formatters.currency(o.totalAmount), style: cell),
+          Text(Formatters.currency(o.isShippedOrDelivered ? o.netSale : o.totalAmount), style: cell),
           Align(alignment: Alignment.centerLeft, child: OrderStatusChip(status: o.deliveryStatus)),
         ]),
     ]);

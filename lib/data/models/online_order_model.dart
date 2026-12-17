@@ -267,6 +267,10 @@ class OnlineOrderModel {
   /// already recorded are taken off, since Daraz deducts them from the payout.
   double get expectedPayout => totalAmount - penaltyAmount;
 
+  /// Sale value after penalties (penalties on a shipped order come off its sale).
+  double get netSale => totalAmount - penaltyAmount;
+  double get netProfit => grossProfit - penaltyAmount;
+
   String get sourceLabel => isDaraz ? 'Daraz' : 'Direct';
 
   String get displayCustomerName =>

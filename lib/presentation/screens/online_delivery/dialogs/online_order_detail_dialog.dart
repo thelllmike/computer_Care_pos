@@ -256,7 +256,11 @@ class OnlineOrderDetailDialog extends ConsumerWidget {
                       if (order.penaltyAmount > 0)
                         _DetailRow(
                             label: 'Penalties',
-                            value: Formatters.currency(order.penaltyAmount),
+                            value: '- ${Formatters.currency(order.penaltyAmount)}'),
+                      if (order.penaltyAmount > 0 && order.isShippedOrDelivered)
+                        _DetailRow(
+                            label: 'Sale after',
+                            value: Formatters.currency(order.netSale),
                             bold: true),
                       if (order.settlementStatus != 'NONE')
                         _DetailRow(
