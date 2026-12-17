@@ -1,9 +1,13 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../data/models/online_order_model.dart';
+import '../../../data/local/database/app_database.dart';
 import '../../../data/services/online_delivery_service.dart';
+import '../../../data/services/online_order_sale_service.dart';
 import '../auth/auth_provider.dart';
+import '../core/database_provider.dart';
 import '../core/supabase_provider.dart';
+import '../core/sync_provider.dart';
 
 // ──────────────────────────────────────────────────────────────
 // Service provider
@@ -185,19 +189,54 @@ class OnlineOrderActionNotifier
     }
   }
 
-  // Mark as Shipped (calls RPC)
+  // Mark as Shipped.
+  // 1. Record the order as a normal POS sale on this computer — deducts
+  //    stock, marks serials SOLD, adds the payment, shows in sales + reports.
+  // 2. Push it to Supabase with the normal sync.
+  // 3. Link the sale to the order and mark it SHIPPED on the server.
+  // Safe to retry: the sale id is fixed per order, so a second press after a
+  // failure reuses the same sale instead of selling the stock twice.
   Future<void> markShipped(String orderId) async {
     state = state.copyWith(isLoading: true, error: null);
     try {
-      final userId =
-          _ref.read(authNotifierProvider).user?.id ?? '';
-      final result = await _service.markShipped(orderId, userId);
+      final userId = _ref.read(authNotifierProvider).user?.id ?? '';
+      final order = await _service.fetchOrderById(orderId);
+      if (order == null) throw const OnlineOrderSaleException('Order not found.');
+
+      final db = _ref.read(databaseProvider);
+      final sale = await OnlineOrderSaleService(db).recordSale(order, userId: userId);
+
+      await _pushUntilSynced(db, sale.id);
+
+      final result = await _service.linkSale(orderId, sale.id, userId);
       _ref.read(onlineOrdersRefreshProvider.notifier).state++;
       state = state.copyWith(
-          isLoading: false, isSuccess: true, resultData: result);
+          isLoading: false,
+          isSuccess: true,
+          resultData: {...result, 'invoice_number': sale.invoiceNumber});
     } catch (e) {
+      _ref.read(onlineOrdersRefreshProvider.notifier).state++;
       state = state.copyWith(isLoading: false, error: e.toString());
     }
+  }
+
+  /// Pushes local changes until [saleId] has reached Supabase.
+  Future<void> _pushUntilSynced(AppDatabase db, String saleId) async {
+    final sync = _ref.read(syncProvider.notifier);
+    for (var attempt = 0; attempt < 10; attempt++) {
+      final sale = await db.salesDao.getSaleById(saleId);
+      if (sale?.syncStatus == 'SYNCED') return;
+      final result = await sync.pushChanges();
+      if (!result.success && result.errors.any((e) => e.contains('internet'))) break;
+      final after = await db.salesDao.getSaleById(saleId);
+      if (after?.syncStatus == 'SYNCED') return;
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    final sale = await db.salesDao.getSaleById(saleId);
+    throw OnlineOrderSaleException(
+        'Sale ${sale?.invoiceNumber ?? ''} is saved on this computer (stock already '
+        'deducted) but could not be uploaded. Check the internet and press '
+        '"Mark as Shipped" again — it will not sell the items twice.');
   }
 
   // Mark as Delivered (calls RPC)

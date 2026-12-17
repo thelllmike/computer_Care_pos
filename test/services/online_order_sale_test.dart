@@ -1,0 +1,220 @@
+import 'package:drift/drift.dart' hide isNull, isNotNull;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:cp_pos/core/enums/payment_method.dart';
+import 'package:cp_pos/data/local/database/app_database.dart';
+import 'package:cp_pos/data/models/online_order_model.dart';
+import 'package:cp_pos/data/services/online_order_sale_service.dart';
+
+OnlineOrderItemModel _item(String productId,
+        {int qty = 1,
+        double price = 1000,
+        double cost = 600,
+        double discount = 0,
+        bool serial = false,
+        List<String> serialIds = const []}) =>
+    OnlineOrderItemModel(
+      id: 'item-$productId',
+      onlineOrderId: 'order-1',
+      productId: productId,
+      productName: 'Product $productId',
+      requiresSerial: serial,
+      quantity: qty,
+      unitPrice: price,
+      unitCost: cost,
+      discountAmount: discount,
+      totalPrice: price * qty - discount,
+      totalCost: cost * qty,
+      profit: price * qty - discount - cost * qty,
+      createdAt: DateTime.now(),
+      serials: [
+        for (final s in serialIds)
+          OnlineOrderSerialModel(
+            id: 'oos-$s',
+            onlineOrderItemId: 'item-$productId',
+            serialNumberId: s,
+            serialNumber: 'SN-$s',
+            unitCost: cost,
+            createdAt: DateTime.now(),
+          ),
+      ],
+    );
+
+OnlineOrderModel _order(List<OnlineOrderItemModel> items,
+    {double deliveryFee = 0,
+    String paymentMethod = 'CASH',
+    String? customerId,
+    String status = 'PACKED'}) {
+  final subtotal = items.fold<double>(0, (s, i) => s + i.totalPrice);
+  return OnlineOrderModel(
+    id: 'order-1',
+    orderNumber: 'ORD-2026-0001',
+    customerId: customerId,
+    customerName: 'Nimal',
+    customerPhone: '0771234567',
+    customerAddress: 'Colombo',
+    orderDate: DateTime.now(),
+    deliveryStatus: status,
+    subtotal: subtotal,
+    discountAmount: 0,
+    taxAmount: 0,
+    totalAmount: subtotal + deliveryFee,
+    totalCost: items.fold<double>(0, (s, i) => s + i.totalCost),
+    grossProfit: 0,
+    deliveryFee: deliveryFee,
+    isPrepaid: false,
+    paidAmount: 0,
+    paymentMethod: paymentMethod,
+    stockDeducted: false,
+    salesCreated: false,
+    createdAt: DateTime.now(),
+    items: items,
+  );
+}
+
+Future<AppDatabase> _db() async {
+  final db = AppDatabase.forTesting(NativeDatabase.memory());
+  await db.into(db.products).insert(ProductsCompanion.insert(id: 'p1', code: 'P1', name: 'Mouse'));
+  await db.into(db.inventory).insert(InventoryCompanion.insert(
+      id: 'i1', productId: 'p1', quantityOnHand: const Value(10), totalCost: const Value(6000)));
+  await db.into(db.products).insert(ProductsCompanion.insert(
+      id: 'lap', code: 'LAP', name: 'Laptop', requiresSerial: const Value(true)));
+  await db.into(db.inventory).insert(InventoryCompanion.insert(
+      id: 'i2', productId: 'lap', quantityOnHand: const Value(2), totalCost: const Value(200000)));
+  for (final s in ['s1', 's2']) {
+    await db.into(db.serialNumbers).insert(SerialNumbersCompanion.insert(
+        id: s, serialNumber: 'SN-$s', productId: 'lap', unitCost: const Value(100000)));
+  }
+  return db;
+}
+
+void main() {
+  final today = DateTime.now();
+  final from = today.subtract(const Duration(days: 1));
+
+  test('shipping an online order deducts stock and adds a sale to sales and reports', () async {
+    final db = await _db();
+    final order = _order([_item('p1', qty: 3, price: 1000, cost: 600)],
+        deliveryFee: 350, paymentMethod: 'BANK');
+
+    final sale = await OnlineOrderSaleService(db).recordSale(order, userId: 'u1');
+
+    // Stock
+    final inv = await db.inventoryDao.getInventoryByProductId('p1');
+    expect(inv!.quantityOnHand, 7);
+    expect(inv.syncStatus, 'PENDING'); // will be pushed by sync
+
+    // Sale
+    expect(sale.id, order.id);
+    expect(sale.totalAmount, 3350); // 3 x 1000 + 350 delivery
+    expect(sale.paidAmount, 3350);
+    expect(sale.status, 'COMPLETED');
+    expect(sale.notes, contains('ORD-2026-0001'));
+    expect(sale.syncStatus, 'PENDING');
+
+    final detail = (await db.salesDao.getSaleDetail(sale.id))!;
+    expect(detail.items.map((i) => i.productName), containsAll(['Mouse', 'Delivery fee']));
+
+    // Payment, with the order's payment method
+    final pays = await db.salesDao.getSalePayments(sale.id);
+    expect(pays.single.amount, 3350);
+    expect(pays.single.paymentMethod, 'BANK_TRANSFER');
+    expect(pays.single.referenceNumber, 'ORD-2026-0001');
+
+    // Reports and sales history
+    final summary = await db.salesDao.getSalesSummary(from, today);
+    expect(summary.totalSales, 1);
+    expect(summary.totalRevenue, 3350);
+    expect(summary.totalCost, 1800);
+    final history = await db.salesDao.getSalesHistory(startDate: from, endDate: today);
+    expect(history.map((h) => h.sale.id), contains(order.id));
+
+    await db.close();
+  });
+
+  test('shipping twice never sells the stock twice', () async {
+    final db = await _db();
+    final order = _order([_item('p1', qty: 2)]);
+    final svc = OnlineOrderSaleService(db);
+
+    final a = await svc.recordSale(order);
+    final b = await svc.recordSale(order);
+
+    expect(b.id, a.id);
+    expect(b.invoiceNumber, a.invoiceNumber);
+    expect((await db.inventoryDao.getInventoryByProductId('p1'))!.quantityOnHand, 8);
+    expect((await db.salesDao.getSalesSummary(from, today)).totalSales, 1);
+    await db.close();
+  });
+
+  test('serialized items mark their serials SOLD and link them to the sale', () async {
+    final db = await _db();
+    final order = _order([
+      _item('lap', qty: 1, price: 150000, cost: 100000, serial: true, serialIds: ['s1'])
+    ]);
+
+    final sale = await OnlineOrderSaleService(db).recordSale(order);
+
+    final s1 = await (db.select(db.serialNumbers)..where((t) => t.id.equals('s1'))).getSingle();
+    final s2 = await (db.select(db.serialNumbers)..where((t) => t.id.equals('s2'))).getSingle();
+    expect(s1.status, 'SOLD');
+    expect(s1.saleId, sale.id);
+    expect(s2.status, 'IN_STOCK');
+    expect((await db.inventoryDao.getInventoryByProductId('lap'))!.quantityOnHand, 1);
+
+    final saleSerials = await db.select(db.saleSerials).get();
+    expect(saleSerials.single.serialNumberId, 's1');
+    await db.close();
+  });
+
+  test('a serial that is no longer in stock blocks shipping and changes nothing', () async {
+    final db = await _db();
+    await (db.update(db.serialNumbers)..where((t) => t.id.equals('s1')))
+        .write(const SerialNumbersCompanion(status: Value('SOLD')));
+    final order = _order([
+      _item('p1', qty: 1),
+      _item('lap', qty: 1, serial: true, serialIds: ['s1']),
+    ]);
+
+    await expectLater(OnlineOrderSaleService(db).recordSale(order),
+        throwsA(isA<OnlineOrderSaleException>()));
+
+    expect((await db.inventoryDao.getInventoryByProductId('p1'))!.quantityOnHand, 10);
+    expect((await db.salesDao.getSalesSummary(from, today)).totalSales, 0);
+    await db.close();
+  });
+
+  test('missing serials or unknown products are refused', () async {
+    final db = await _db();
+    final svc = OnlineOrderSaleService(db);
+
+    await expectLater(svc.recordSale(_order([_item('lap', qty: 2, serial: true, serialIds: ['s1'])])),
+        throwsA(isA<OnlineOrderSaleException>()));
+    await expectLater(svc.recordSale(_order([_item('ghost')])),
+        throwsA(isA<OnlineOrderSaleException>()));
+    await expectLater(svc.recordSale(_order([])), throwsA(isA<OnlineOrderSaleException>()));
+    expect((await db.salesDao.getSalesSummary(from, today)).totalSales, 0);
+    await db.close();
+  });
+
+  test('a customer this computer does not have yet is left off instead of failing', () async {
+    final db = await _db();
+    final sale = await OnlineOrderSaleService(db)
+        .recordSale(_order([_item('p1')], customerId: 'unknown-customer'));
+    expect(sale.customerId, null);
+    await db.close();
+
+    final db2 = await _db();
+    await db2.into(db2.customers).insert(CustomersCompanion.insert(id: 'c1', code: 'C1', name: 'Nimal'));
+    final sale2 = await OnlineOrderSaleService(db2).recordSale(_order([_item('p1')], customerId: 'c1'));
+    expect(sale2.customerId, 'c1');
+    await db2.close();
+  });
+
+  test('payment method codes map to POS methods', () {
+    expect(OnlineOrderSaleService.paymentMethodFor('CASH').code, 'CASH');
+    expect(OnlineOrderSaleService.paymentMethodFor('CARD').code, 'CARD');
+    expect(OnlineOrderSaleService.paymentMethodFor('BANK').code, 'BANK_TRANSFER');
+    expect(OnlineOrderSaleService.paymentMethodFor('COD').code, 'CASH');
+  });
+}

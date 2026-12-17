@@ -111,8 +111,9 @@ class SalesDao extends DatabaseAccessor<AppDatabase> with _$SalesDaoMixin {
     double creditAmount = 0, // Amount to be added as credit
     String? notes,
     String? createdBy,
+    String? saleId, // Fixed id (e.g. for online orders) so retries never duplicate
   }) async {
-    final id = _uuid.v4();
+    final id = saleId ?? _uuid.v4();
     final now = DateTime.now();
 
     // Retry up to 5 times in case of duplicate invoice number
